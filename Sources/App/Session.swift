@@ -18,6 +18,7 @@ struct SavedSession: Codable {
         var edited: [String]
         /// false = plik nie był jeszcze odczytany albo odczyt się nie udał — czytamy od nowa.
         var analyzed: Bool
+        var marks: [SourceMark]?   // od 1.3
     }
     var version = 1
     var startAt: Int

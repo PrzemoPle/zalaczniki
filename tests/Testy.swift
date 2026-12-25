@@ -94,6 +94,10 @@ private func coreTests() {
                                      ListEntry(title: "Umowa", dateText: "01.09.2022", detail: "", fallbackName: "b")], options: ListOptions())
     check(list == "Załączniki:\n1. Wyrok z dnia 15 lutego 2024 r., sygn. akt I C 1/24;\n2. Umowa z dnia 1 września 2022 r.\n", "format listy", list)
 
+    let demand = classify("WEZWANIE DO ZAPŁATY\nPoznań, 03.04.2024\nWzywam do zapłaty kwoty 4 920,00 zł w terminie 7 dni.")
+    check(ListFormatter.describe(ListEntry(title: demand.title, dateText: "", detail: demand.detail, fallbackName: ""), style: .words).contains("4\u{00A0}920,00 zł"),
+          "kwota nie łamie się między wierszami", demand.detail)
+
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("zal-\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let locked = dir.appendingPathComponent("haslo.pdf")
@@ -102,6 +106,27 @@ private func coreTests() {
     do { _ = try PageLoader.load(locked, page: 0); check(false, "PDF z hasłem zgłasza błąd") }
     catch { check(error.localizedDescription.contains("hasł"), "PDF z hasłem: komunikat", error.localizedDescription) }
     try? FileManager.default.removeItem(at: dir)
+}
+
+/// Dokument cyfrowy (z warstwą tekstu): źródło daty liczone z PDF, także na stronie obróconej.
+private func textPDFMarks() {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("zal-\(UUID().uuidString).pdf")
+    var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+    let ctx = CGContext(url as CFURL, mediaBox: &box, nil)!
+    ctx.beginPDFPage(nil)
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    let font: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14)]
+    ("UMOWA NAJMU LOKALU" as NSString).draw(at: NSPoint(x: 60, y: 780), withAttributes: font)
+    ("zawarta w dniu 01.09.2022 r. w Poznaniu pomiędzy wynajmującym a najemcą lokalu" as NSString).draw(at: NSPoint(x: 60, y: 740), withAttributes: font)
+    ("Strony ustalają czynsz w wysokości opisanej w dalszej części niniejszej umowy." as NSString).draw(at: NSPoint(x: 60, y: 700), withAttributes: font)
+    ctx.endPDFPage(); ctx.closePDF()
+    NSGraphicsContext.current = nil
+    defer { try? FileManager.default.removeItem(at: url) }
+    let loaded = try! PageLoader.load(url, page: 0)
+    guard let text = OCR.fromEmbedded(loaded.embeddedText) else { return check(false, "warstwa tekstu odczytana") }
+    let marks = SourceMark.find(Classifier.classify(text), in: text, page: loaded)
+    let d = marks.first { $0.kind == .date }
+    check(d != nil && abs(d!.y - (842 - 755) / 842) < 0.03 && d!.x > 0.2 && d!.width < 0.2, "źródło daty z warstwy tekstu PDF", "\(marks)")
 }
 
 private func textImage(_ text: String) -> NSImage {
@@ -204,6 +229,57 @@ private func textImage(_ text: String) -> NSImage {
     m2.add([b])
     check(m2.items.count == 3 && m2.skipped.first?.reason == .duplicate, "duplikat zgłoszony z nazwą")
 
+    // Trzy stany: do sprawdzenia / niesprawdzone / sprawdzone; ⌘↩ prowadzi po wszystkich pozycjach.
+    let p = AppModel(sessionURL: nil); p.undoOverride = undo
+    let f1 = pdf("n1.pdf", ["UMOWA NAJMU LOKALU\nzawarta w dniu 01.09.2022 r. w Poznaniu pomiędzy stronami umowy"])
+    let f2 = pdf("n2.pdf", ["WYPOWIEDZENIE UMOWY NAJMU\nPoznań, dnia 05.10.2023 r., wypowiadam umowę najmu lokalu"])
+    let f3 = pdf("n3.pdf", ["ANEKS NR 1 DO UMOWY NAJMU\nzawarty w dniu 07.10.2023 r. w Poznaniu pomiędzy stronami umowy"])
+    let f4 = pdf("n4.pdf", ["PROTOKÓŁ ODBIORU\nsporządzony w dniu 09.10.2023 r. w Poznaniu przez strony umowy"])
+    p.add([f1, f2, f3, f4]); await idle(p)
+    let ids = p.items.map(\.id)
+    check(p.reviewCount == 0 && p.reviewedCount == 0, "pewne, ale niesprawdzone", "\(p.items.map(\.reasons))")
+    check(p.unfinished.isEmpty && p.uncheckedCount == 4, "niesprawdzone nie blokują kopiowania, ale są policzone")
+    p.selection = ids[0]; p.markReviewed()
+    check(p.reviewedCount == 1 && p.selection == ids[1], "⌘↩ przechodzi do następnej niesprawdzonej, też bez flagi")
+    p.selection = ids[3]; p.markReviewed()
+    check(p.selection == ids[1], "po ostatniej wraca do pierwszej pominiętej")
+    p.selection = ids[1]; p.markReviewed(); p.markReviewed()
+    check(p.reviewedCount == 4 && p.uncheckedCount == 0, "wszystkie sprawdzone")
+
+    // Zaznaczanie wielu i przenoszenie na wskazaną pozycję.
+    p.selectedIDs = [ids[0], ids[2]]
+    step { p.moveSelected(to: 4) }
+    check(p.items.map(\.id) == [ids[1], ids[3], ids[0], ids[2]], "blok na koniec listy")
+    undo.undo()
+    check(p.items.map(\.id) == ids, "cofnięcie przeniesienia bloku")
+    p.startAt = 10; p.selectedIDs = [ids[3]]
+    step { p.moveSelected(to: 11) }
+    check(p.items.map(\.id) == [ids[0], ids[3], ids[1], ids[2]], "pozycja liczona od pierwszego numeru")
+    p.selectedIDs = [ids[0], ids[3]]
+    step { p.moveSelected(by: -1) }
+    check(p.items.map(\.id) == [ids[0], ids[3], ids[1], ids[2]], "blok przy krawędzi się nie rozsypuje")
+    step { p.moveSelected(by: 1) }
+    check(p.items.map(\.id) == [ids[1], ids[0], ids[3], ids[2]], "blok o jedno miejsce niżej")
+    step { p.removeSelected() }
+    check(p.items.map(\.id) == [ids[1], ids[2]] && p.selection != nil, "usunięcie zaznaczonych")
+    undo.undo()
+    check(p.items.count == 4, "cofnięcie usunięcia kilku")
+
+    // Źródło opisu i daty na podglądzie.
+    let marks = p.items.first { $0.id == ids[1] }!.marks
+    let t = marks.first { $0.kind == .title }, d = marks.first { $0.kind == .date }
+    check(t != nil && d != nil, "zaznaczenie tytułu i daty", "\(marks)")
+    if let t, let d { check(t.y < d.y && d.width < 0.4 && d.x > 0.1, "data zaznaczona w swoim wierszu, nie cały wiersz", "\(marks)") }
+    p.binding(ids[1], \.dateText).wrappedValue = "06.10.2023"
+    check(!p.items.first { $0.id == ids[1] }!.visibleMarks.contains { $0.kind == .date }, "po ręcznej zmianie daty nie wskazujemy starego źródła")
+
+    // Zapis z wersji 1.2 (bez pola marks) musi się otworzyć.
+    let old = #"{"version":1,"startAt":3,"items":[{"path":"\#(f1.path)","pageIndex":0,"pageCount":1,"orientation":1,"title":"Stary opis","dateText":"","detail":"","reasons":[],"reviewed":true,"fromAI":false,"edited":["title"],"analyzed":true}]}"#
+    try! Data(old.utf8).write(to: session)
+    let m4 = AppModel(sessionURL: session)
+    check(m4.items.first?.title == "Stary opis" && m4.startAt == 3, "zapis z 1.2 otwiera się w 1.3")
+    await idle(m4)
+
     // Uszkodzony plik sesji nie może wywrócić programu ani zostać po cichu nadpisany.
     try! Data("{zepsute".utf8).write(to: session)
     let m3 = AppModel(sessionURL: session)
@@ -217,6 +293,7 @@ struct Testy {
         _ = NSApplication.shared
         Task { @MainActor in
             coreTests()
+            textPDFMarks()
             await modelTests()
             print(failures == 0 ? "✓ Wszystkie testy przeszły (\(passed))" : "✗ Nie przeszło \(failures) z \(passed + failures)")
             exit(failures == 0 ? 0 : 1)

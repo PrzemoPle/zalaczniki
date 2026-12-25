@@ -48,6 +48,13 @@ struct Attachment: Identifiable {
     var preview: Data?
     var source: Source = .local
     var aiNote: String?
+    var marks: [SourceMark] = []
+
+    /// Zaznaczenia, które nadal odpowiadają treści pól: tylko strona źródłowa, bez pól zmienionych ręcznie i opisów AI.
+    var visibleMarks: [SourceMark] {
+        guard source == .local, viewedPage == pageIndex else { return [] }
+        return marks.filter { !edited.contains($0.kind == .title ? .title : .dateText) }
+    }
 
     var fileName: String { url.lastPathComponent }
     var isUnread: Bool { phase == .waiting || phase == .reading || phase == .asking }
@@ -77,7 +84,19 @@ struct Toast: Equatable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var items: [Attachment] = []
-    @Published var selection: UUID?
+    @Published var selectedIDs: Set<UUID> = []
+    /// Jedyna zaznaczona pozycja; nil przy braku albo wielu zaznaczonych.
+    var selection: UUID? {
+        get { selectedIDs.count == 1 ? selectedIDs.first : nil }
+        set { selectedIDs = newValue.map { [$0] } ?? [] }
+    }
+    /// Prośba o pokazanie pozycji na liście — po skoku z klawiatury lub przeniesieniu, nie po kliknięciu.
+    struct ScrollRequest: Equatable { let id: UUID; let token = UUID() }
+    @Published var scrollRequest: ScrollRequest?
+    /// Powiększenie podglądu (1 = szerokość okna), wspólne dla wszystkich dokumentów.
+    @Published var zoom: CGFloat = 1
+    static let zoomRange: ClosedRange<CGFloat> = 1...4
+    @Published var showMarks: Bool { didSet { save(showMarks, "showMarks") } }
     @Published var pane: Pane = .document
     @Published var toast: Toast?
     @Published var skipped: [SkippedFile] = []
@@ -113,6 +132,7 @@ final class AppModel: ObservableObject {
         dateStyle = DateStyle(rawValue: d.string(forKey: "dateStyle") ?? "") ?? .words
         ending = LineEnding(rawValue: d.string(forKey: "ending") ?? "") ?? .semicolon
         header = d.object(forKey: "header") as? Bool ?? true
+        showMarks = d.object(forKey: "showMarks") as? Bool ?? true
         lowercaseStart = d.bool(forKey: "lowercaseStart")
         aiMode = AIMode(rawValue: d.string(forKey: "aiMode") ?? "") ?? .off
         guard sessionURL != nil else { return }
@@ -134,6 +154,9 @@ final class AppModel: ObservableObject {
     var renderedList: String { ListFormatter.render(items.map(\.entry), options: options) }
     var reviewCount: Int { items.filter(\.needsReview).count }
     var busyCount: Int { items.filter(\.isBusy).count }
+    var reviewedCount: Int { items.filter { $0.reviewed && !$0.needsReview }.count }
+    /// Odczytane bez zastrzeżeń, ale jeszcze niepotwierdzone przez człowieka.
+    var uncheckedCount: Int { items.filter { !$0.isUnread && !$0.reviewed && !$0.needsReview }.count }
     var unreadCount: Int { items.filter(\.isUnread).count }
 
     /// Powody, dla których lista nie jest jeszcze gotowa do wklejenia. Puste = gotowa.
@@ -224,7 +247,7 @@ final class AppModel: ObservableObject {
         guard !fresh.isEmpty else { return }
         let newItems = fresh.map { Attachment(url: $0) }
         items.append(contentsOf: newItems)
-        if selection == nil { selection = newItems.first?.id }
+        if selectedIDs.isEmpty { selection = newItems.first?.id }
         queue.append(contentsOf: newItems.map(\.id))
         pump()
     }
@@ -251,6 +274,7 @@ final class AppModel: ObservableObject {
         var preview: Data?
         var thumbnail: CGImage
         var bookmark: Data?
+        var marks: [SourceMark]
     }
 
     nonisolated private static func analyze(_ url: URL, page: Int) throws -> Analysis {
@@ -258,12 +282,14 @@ final class AppModel: ObservableObject {
         let text = OCR.fromEmbedded(loaded.embeddedText) ?? OCR.recognize(loaded.image)
         // Skan zeskanowany bokiem pokazujemy (i wysyłamy do AI) już obrócony.
         let page = PageLoader.upright(loaded.image, text.orientation)
+        let suggestion = Classifier.classify(text)
         return Analysis(pageCount: loaded.pageCount,
                         text: text,
-                        suggestion: Classifier.classify(text),
+                        suggestion: suggestion,
                         preview: PageLoader.jpeg(page, maxSide: 1568, quality: 0.75),
                         thumbnail: PageLoader.downscale(page, maxSide: 120),
-                        bookmark: try? url.bookmarkData())
+                        bookmark: try? url.bookmarkData(),
+                        marks: SourceMark.find(suggestion, in: text, page: loaded))
     }
 
     /// Sam obraz strony, bez rozpoznawania.
@@ -307,6 +333,7 @@ final class AppModel: ObservableObject {
             if items[j].viewedPage == page { items[j].preview = a.preview }
             fill(j, title: s.title, date: s.date.map(PLDate.shortNumeric) ?? "", detail: s.detail)
             items[j].reasons = s.reasons
+            items[j].marks = a.marks
             items[j].source = .local
             items[j].aiNote = nil
 
@@ -377,14 +404,14 @@ final class AppModel: ObservableObject {
     private struct Fields {
         var title: String, dateText: String, detail: String
         var reasons: [String], reviewed: Bool, edited: Set<Attachment.Field>
-        var source: Attachment.Source, pageIndex: Int, phase: Attachment.Phase
+        var source: Attachment.Source, marks: [SourceMark], pageIndex: Int, phase: Attachment.Phase
     }
 
     private func registerFieldsUndo(_ id: UUID, _ name: String) {
         guard let i = index(id) else { return }
         let a = items[i]
         let old = Fields(title: a.title, dateText: a.dateText, detail: a.detail, reasons: a.reasons, reviewed: a.reviewed,
-                         edited: a.edited, source: a.source, pageIndex: a.pageIndex, phase: a.isBusy ? .done : a.phase)
+                         edited: a.edited, source: a.source, marks: a.marks, pageIndex: a.pageIndex, phase: a.isBusy ? .done : a.phase)
         undo?.registerUndo(withTarget: self) { m in
             MainActor.assumeIsolated {
                 m.registerFieldsUndo(id, name)
@@ -399,7 +426,7 @@ final class AppModel: ObservableObject {
         items[i].run += 1   // trwający odczyt nie może nadpisać przywróconego opisu
         items[i].title = f.title; items[i].dateText = f.dateText; items[i].detail = f.detail
         items[i].reasons = f.reasons; items[i].reviewed = f.reviewed; items[i].edited = f.edited
-        items[i].source = f.source; items[i].pageIndex = f.pageIndex; items[i].phase = f.phase
+        items[i].source = f.source; items[i].marks = f.marks; items[i].pageIndex = f.pageIndex; items[i].phase = f.phase
         showPage(id, f.pageIndex)
     }
 
@@ -425,7 +452,8 @@ final class AppModel: ObservableObject {
         }
         let ids = Set(items.map(\.id))
         queue.removeAll { !ids.contains($0) }
-        if selection.map({ !ids.contains($0) }) ?? true { selection = items.first?.id }
+        selectedIDs.formIntersection(ids)
+        if selectedIDs.isEmpty { selection = items.first?.id }
         pump()
     }
 
@@ -437,11 +465,48 @@ final class AppModel: ObservableObject {
         setList(new, "zmiany kolejności")
     }
 
+    /// Przesuwa zaznaczone o jedno miejsce; przy krawędzi listy blok zostaje w całości.
     func moveSelected(by offset: Int) {
-        guard let id = selection, let i = index(id), items.indices.contains(i + offset) else { return }
         var new = items
-        new.swapAt(i, i + offset)
+        let picked = new.indices.filter { selectedIDs.contains(new[$0].id) }
+        for i in offset < 0 ? picked : picked.reversed() {
+            let j = i + offset
+            guard new.indices.contains(j), !selectedIDs.contains(new[j].id) else { continue }
+            new.swapAt(i, j)
+        }
+        guard new.map(\.id) != items.map(\.id) else { return }
         setList(new, "zmiany kolejności")
+    }
+
+    /// Przenosi zaznaczone jako blok, tak by zaczynał się od podanego numeru załącznika.
+    func moveSelected(to number: Int) {
+        let picked = items.filter { selectedIDs.contains($0.id) }
+        guard !picked.isEmpty else { return }
+        var new = items.filter { !selectedIDs.contains($0.id) }
+        new.insert(contentsOf: picked, at: max(0, min(number - startAt, new.count)))
+        guard new.map(\.id) != items.map(\.id) else { return }
+        setList(new, "zmiany kolejności")
+        scrollRequest = ScrollRequest(id: picked[0].id)
+    }
+
+    func askWhereToMove() {
+        guard let first = items.firstIndex(where: { selectedIDs.contains($0.id) }) else { return }
+        let last = startAt + items.count - 1
+        let alert = NSAlert()
+        alert.messageText = selectedIDs.count == 1 ? "Przenieś na pozycję" : "Przenieś \(plural(selectedIDs.count, "pozycję", "pozycje", "pozycji")) na miejsce"
+        alert.informativeText = "Podaj numer załącznika od \(startAt) do \(last)."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
+        field.integerValue = first + startAt
+        field.setAccessibilityLabel("Numer załącznika")
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Przenieś")
+        alert.addButton(withTitle: "Anuluj")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let number = Int(field.stringValue.trimmed), (startAt...last).contains(number) else {
+            return show("Nie ma pozycji o takim numerze — podaj liczbę od \(startAt) do \(last).", .error)
+        }
+        moveSelected(to: number)
     }
 
     func sortByName() {
@@ -461,11 +526,15 @@ final class AppModel: ObservableObject {
         }.map(\.1), "sortowania")
     }
 
-    func remove(_ id: UUID) {
-        guard let i = index(id) else { return }
-        var new = items
-        new.remove(at: i)
-        if selection == id { selection = new.indices.contains(i) ? new[i].id : new.last?.id }
+    func remove(_ id: UUID) { remove([id]) }
+    func removeSelected() { remove(selectedIDs) }
+
+    private func remove(_ ids: Set<UUID>) {
+        guard let first = items.firstIndex(where: { ids.contains($0.id) }) else { return }
+        let new = items.filter { !ids.contains($0.id) }
+        if selectedIDs.subtracting(ids).isEmpty {
+            selection = new.isEmpty ? nil : new[min(first, new.count - 1)].id
+        }
         setList(new, "usunięcia z listy")
     }
 
@@ -486,22 +555,42 @@ final class AppModel: ObservableObject {
         pane = .document
     }
 
+    /// Zatwierdza zaznaczone i prowadzi do następnej niesprawdzonej — także tej bez ostrzeżenia.
     func markReviewed() {
-        guard let id = selection, let i = index(id), !items[i].isUnread else { return }
-        guard items[i].hasTitle else { return show("Najpierw wpisz opis tej pozycji.", .error) }
-        items[i].reviewed = true
-        selectNextToReview()
-    }
-
-    func selectNextToReview() {
-        guard !items.isEmpty else { return }
-        let start = selection.flatMap(index) ?? -1
-        let order = Array(items.indices.dropFirst(start + 1)) + Array(items.indices.prefix(start + 1))
-        if let next = order.first(where: { items[$0].needsReview }) {
-            selection = items[next].id
+        let picked = items.indices.filter { selectedIDs.contains(items[$0].id) && !items[$0].isUnread }
+        guard !picked.isEmpty else { return }
+        if let empty = picked.first(where: { !items[$0].hasTitle }) {
+            selection = items[empty].id
             pane = .document
+            return show("Najpierw wpisz opis tej pozycji.", .error)
+        }
+        for i in picked { items[i].reviewed = true }
+        if !selectNext(where: { !$0.isUnread && (!$0.reviewed || $0.needsReview) }), unreadCount == 0 {
+            show("Wszystkie pozycje sprawdzone (\(items.count)). Lista jest gotowa do skopiowania.")
         }
     }
+
+    func unmarkReviewed() {
+        for i in items.indices where selectedIDs.contains(items[i].id) { items[i].reviewed = false }
+    }
+
+    @discardableResult
+    private func selectNext(where match: (Attachment) -> Bool) -> Bool {
+        let start = items.lastIndex { selectedIDs.contains($0.id) } ?? -1
+        let order = Array(items.indices.dropFirst(start + 1)) + Array(items.indices.prefix(start + 1))
+        guard let next = order.first(where: { match(items[$0]) }) else { return false }
+        selection = items[next].id
+        scrollRequest = ScrollRequest(id: items[next].id)
+        pane = .document
+        return true
+    }
+
+    func setZoom(_ value: CGFloat) { zoom = min(max(value, Self.zoomRange.lowerBound), Self.zoomRange.upperBound) }
+    func zoom(by step: CGFloat) { setZoom(((zoom + step) * 2).rounded() / 2) }
+
+    func selectNextUnchecked() { selectNext { !$0.isUnread && !$0.reviewed } }
+
+    func selectNextToReview() { selectNext { $0.needsReview } }
 
     // MARK: - Eksport
 
@@ -559,7 +648,7 @@ final class AppModel: ObservableObject {
             SavedSession.Item(path: a.url.path, bookmark: a.bookmark, pageIndex: a.pageIndex, pageCount: a.pageCount,
                               orientation: a.orientation.rawValue, title: a.title, dateText: a.dateText, detail: a.detail,
                               reasons: a.reasons, reviewed: a.reviewed, fromAI: a.source == .ai,
-                              edited: a.edited.map(\.rawValue), analyzed: a.phase == .done || a.phase == .restoring)
+                              edited: a.edited.map(\.rawValue), analyzed: a.phase == .done || a.phase == .restoring, marks: a.marks)
         })
         do {
             try SessionStore.save(saved, to: sessionURL)
@@ -582,6 +671,7 @@ final class AppModel: ObservableObject {
             a.reasons = s.reasons; a.reviewed = s.reviewed
             a.source = s.fromAI ? .ai : .local
             a.edited = Set(s.edited.compactMap(Attachment.Field.init(rawValue:)))
+            a.marks = s.marks ?? []
             a.phase = s.analyzed ? .restoring : .waiting
             return a
         }

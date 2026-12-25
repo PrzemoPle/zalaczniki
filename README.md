@@ -15,7 +15,7 @@ Załączniki:
 5. Nakaz zapłaty Sądu Rejonowego Poznań-Grunwald i Jeżyce w Poznaniu z dnia 20 sierpnia 2024 r., wydany w postępowaniu upominawczym, sygn. akt V GNc 5678/24.
 ```
 
-![Edycja pozycji z oznaczeniem „do sprawdzenia"](docs/dokument.png)
+![Sprawdzanie pozycji: na skanie zaznaczono, skąd wzięto opis i datę](docs/dokument.png)
 
 ## Co potrafi
 
@@ -26,7 +26,7 @@ Załączniki:
 - **Wybiera właściwą datę** — datę wystawienia albo sporządzenia, a nie datę urodzenia, termin płatności
   czy datę ustawy przywołanej w treści.
 - **Uczciwie mówi, czego nie wie** — pozycje, których nie jest pewien, oznacza pomarańczowym trójkątem
-  z konkretnym powodem („Nie odczytano nazwy sklepu", „Na stronie jest kilka dat"). ⌘G przeskakuje do następnej.
+  z konkretnym powodem („Nie odczytano nazwy sklepu", „Nie znaleziono daty dokumentu").
 - **Łatwa edycja** — opis, data i dopisek to zwykłe pola; datę można wpisać dowolnie („12.3.2019",
   „12 marca 2019"), a na bieżąco widać, jak pozycja będzie wyglądać w pozwie.
 - **Format listy do wyboru** — „1." / „1)" / „Załącznik nr 1 –", daty słownie albo cyfrowo, średniki,
@@ -36,6 +36,14 @@ Załączniki:
   wybór innej strony, gdy pierwsza jest okładką; skany zeskanowane bokiem są obracane automatycznie.
 
 ![Gotowa lista z opcjami formatu](docs/lista.png)
+
+## Szybkie sprawdzanie
+
+- Każda pozycja ma jeden z trzech stanów: ostrzeżenie, jeszcze niesprawdzona, sprawdzona. Na dole listy widać np. „12 z 40 sprawdzonych".
+- ⌘↩ potwierdza pozycję i prowadzi do następnej niesprawdzonej; ⌘G przeskakuje tylko po ostrzeżeniach.
+- Na skanie zaznaczone jest miejsce, z którego program wziął opis (niebieskie) i datę (fioletowe).
+- Podgląd można powiększyć do 400% (⌘+, ⌘−, ⌘0 albo gest na gładziku).
+- Kilka pozycji naraz można zatwierdzić, usunąć albo przenieść pod wskazany numer (⌘J).
 
 ## Praca nie ginie
 

@@ -15,6 +15,7 @@ struct ZalacznikiApp: App {
         WindowGroup("Załączniki") {
             ContentView().environmentObject(model)
         }
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("O aplikacji \(AppInfo.name)", action: AboutWindow.show)
@@ -30,16 +31,21 @@ struct ZalacznikiApp: App {
                 Button("Kopiuj listę", action: model.copyList).keyboardShortcut("c", modifiers: [.command, .shift])
                 Divider()
                 Button("Oznacz jako sprawdzone", action: model.markReviewed).keyboardShortcut(.return, modifiers: .command)
-                Button("Następna do sprawdzenia", action: model.selectNextToReview).keyboardShortcut("g")
+                Button("Następna z ostrzeżeniem", action: model.selectNextToReview).keyboardShortcut("g")
                 Divider()
                 Button("Przesuń wyżej") { model.moveSelected(by: -1) }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
                 Button("Przesuń niżej") { model.moveSelected(by: 1) }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                Button("Przenieś na pozycję…", action: model.askWhereToMove).keyboardShortcut("j")
                 Divider()
                 Button("Sortuj według nazw plików", action: model.sortByName)
                 Button("Sortuj według dat dokumentów", action: model.sortByDate)
                 Divider()
                 Button("Pokaż dokument") { model.pane = .document }.keyboardShortcut("1")
                 Button("Pokaż gotową listę") { model.pane = .list }.keyboardShortcut("2")
+                Divider()
+                Button("Powiększ podgląd") { model.zoom(by: 0.5) }.keyboardShortcut("+")
+                Button("Pomniejsz podgląd") { model.zoom(by: -0.5) }.keyboardShortcut("-")
+                Button("Dopasuj podgląd") { model.zoom = 1 }.keyboardShortcut("0")
             }
         }
         Settings {

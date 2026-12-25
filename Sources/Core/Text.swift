@@ -66,7 +66,9 @@ extension String {
     }
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     var collapsedSpaces: String {
-        components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        // Twarda spacja zostaje: trzyma razem kwoty („4 920,00") przy łamaniu wierszy.
+        components(separatedBy: .whitespacesAndNewlines.subtracting(CharacterSet(charactersIn: "\u{00A0}")))
+            .filter { !$0.isEmpty }.joined(separator: " ")
     }
     var letterCount: Int { unicodeScalars.filter { CharacterSet.letters.contains($0) }.count }
     var upperRatio: Double {

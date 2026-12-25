@@ -23,6 +23,46 @@ struct LoadedPage {
     var image: CGImage
     var pageCount: Int
     var embeddedText: String?
+    var document: PDFDocument?   // trzyma `pdfPage` przy życiu
+    var pdfPage: PDFPage?
+
+    /// Położenie fragmentu wiersza w dokumencie cyfrowym, znormalizowane 0–1 od lewego górnego rogu.
+    func box(ofLine line: String, part: NSRange?) -> CGRect? {
+        guard let pdfPage, let text = embeddedText as NSString? else { return nil }
+        var range = text.range(of: line)
+        guard range.location != NSNotFound else { return nil }
+        if let part { range = NSRange(location: range.location + part.location, length: part.length) }
+        guard NSMaxRange(range) <= text.length, let selection = pdfPage.selection(for: range) else { return nil }
+        let media = pdfPage.bounds(for: .mediaBox)
+        let size = pdfPage.rotation % 180 != 0 ? CGSize(width: media.height, height: media.width) : media.size
+        let r = selection.bounds(for: pdfPage).applying(pdfPage.transform(for: .mediaBox))
+        guard !r.isEmpty, size.width > 0, size.height > 0 else { return nil }
+        return CGRect(x: r.minX / size.width, y: 1 - r.maxY / size.height, width: r.width / size.width, height: r.height / size.height)
+    }
+}
+
+/// Miejsce na stronie, z którego program wziął opis albo datę. Współrzędne 0–1 od lewego górnego rogu.
+struct SourceMark: Codable, Equatable {
+    enum Kind: String, Codable { case title, date }
+    var kind: Kind
+    var x: Double, y: Double, width: Double, height: Double
+
+    static func find(_ s: Suggestion, in text: PageText, page: LoadedPage) -> [SourceMark] {
+        func mark(_ kind: Kind, _ line: Int?, _ part: NSRange?) -> SourceMark? {
+            guard let line, text.lines.indices.contains(line) else { return nil }
+            let l = text.lines[line]
+            var box = page.box(ofLine: l.text, part: part)
+            if let b = l.box {
+                box = b
+                // OCR podaje ramkę całego wiersza; położenie daty szacujemy z pozycji znaków.
+                let n = CGFloat(max((l.text as NSString).length, 1))
+                if let part { box = CGRect(x: b.minX + b.width * CGFloat(part.location) / n, y: b.minY,
+                                           width: b.width * CGFloat(part.length) / n, height: b.height) }
+            }
+            return box.map { SourceMark(kind: kind, x: $0.minX, y: $0.minY, width: $0.width, height: $0.height) }
+        }
+        return [mark(.title, s.titleLine, nil), mark(.date, s.dateLine, s.dateRange)].compactMap { $0 }
+    }
 }
 
 enum LoadError: LocalizedError {
@@ -47,7 +87,7 @@ enum PageLoader {
             if doc.isLocked { throw LoadError.locked }
             guard doc.pageCount > 0, let page = doc.page(at: min(index, doc.pageCount - 1)) else { throw LoadError.unreadable }
             let image = try render(page, maxSide: maxSide)
-            return LoadedPage(image: image, pageCount: doc.pageCount, embeddedText: page.string)
+            return LoadedPage(image: image, pageCount: doc.pageCount, embeddedText: page.string, document: doc, pdfPage: page)
         }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { throw LoadError.unreadable }
         let count = max(CGImageSourceGetCount(src), 1)
