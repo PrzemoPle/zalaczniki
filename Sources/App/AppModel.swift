@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,7 +9,7 @@ enum AIMode: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .off: return "Wyłączony — skany nie opuszczają komputera"
-        case .flagged: return "Tylko dla pozycji, których program nie rozpoznał"
+        case .flagged: return "Tylko dla pozycji oznaczonych do sprawdzenia"
         case .all: return "Dla wszystkich dokumentów"
         }
     }
@@ -21,32 +22,56 @@ enum Pane: String, CaseIterable, Identifiable {
 }
 
 struct Attachment: Identifiable {
-    enum Phase: Equatable { case waiting, reading, asking, done, failed(String) }
+    /// `restoring` = pozycja z poprzedniej sesji; opis już jest, wczytujemy tylko podgląd.
+    enum Phase: Equatable { case waiting, reading, asking, restoring, done, failed(String) }
     enum Source { case local, ai }
+    enum Field: String { case title, dateText, detail }
 
     let id = UUID()
-    let url: URL
-    var pageIndex = 0
+    var url: URL
+    var bookmark: Data?
+    var pageIndex = 0          // strona, z której pochodzi opis
+    var viewedPage = 0         // strona widoczna w podglądzie
     var pageCount = 1
+    var orientation: CGImagePropertyOrientation = .up
     var phase: Phase = .waiting
     var title = ""
     var dateText = ""
     var detail = ""
     var reasons: [String] = []
     var reviewed = false
-    var ocrText = ""
+    var edited: Set<Field> = []   // pola wpisane ręcznie — odczyt ich nie nadpisuje
+    var forceAI = false
+    var run = 0                   // numer odczytu; wynik przerwanego odczytu jest pomijany
+    var fileMissing = false
     var thumbnail: NSImage?
     var preview: Data?
     var source: Source = .local
     var aiNote: String?
 
     var fileName: String { url.lastPathComponent }
-    var isBusy: Bool { phase == .waiting || phase == .reading || phase == .asking }
+    var isUnread: Bool { phase == .waiting || phase == .reading || phase == .asking }
+    var isBusy: Bool { isUnread || phase == .restoring }
+    var hasTitle: Bool { !title.trimmed.isEmpty }
+    var isFailed: Bool { if case .failed = phase { return true }; return false }
     var needsReview: Bool {
-        if case .failed = phase { return !reviewed }
-        return phase == .done && !reviewed && !reasons.isEmpty
+        if isUnread { return false }
+        return !hasTitle || (!reviewed && (isFailed || !reasons.isEmpty))
     }
     var entry: ListEntry { ListEntry(title: title, dateText: dateText, detail: detail, fallbackName: fileName) }
+}
+
+/// Plik, którego nie dodano do listy.
+struct SkippedFile: Equatable {
+    enum Reason { case duplicate, unsupported }
+    let name: String
+    let reason: Reason
+}
+
+struct Toast: Equatable {
+    enum Kind { case success, info, error }
+    let text: String
+    let kind: Kind
 }
 
 @MainActor
@@ -54,13 +79,15 @@ final class AppModel: ObservableObject {
     @Published var items: [Attachment] = []
     @Published var selection: UUID?
     @Published var pane: Pane = .document
-    @Published var toast: String?
+    @Published var toast: Toast?
+    @Published var skipped: [SkippedFile] = []
+    /// Numeracja należy do konkretnej listy, więc nowa lista zaczyna od 1.
+    @Published var startAt = 1
 
     // Ustawienia listy i AI — pamiętane między uruchomieniami.
     @Published var numbering: Numbering { didSet { save(numbering.rawValue, "numbering") } }
     @Published var dateStyle: DateStyle { didSet { save(dateStyle.rawValue, "dateStyle") } }
     @Published var ending: LineEnding { didSet { save(ending.rawValue, "ending") } }
-    @Published var startAt: Int { didSet { save(startAt, "startAt") } }
     @Published var header: Bool { didSet { save(header, "header") } }
     @Published var lowercaseStart: Bool { didSet { save(lowercaseStart, "lowercaseStart") } }
     @Published var aiMode: AIMode { didSet { save(aiMode.rawValue, "aiMode") } }
@@ -72,15 +99,30 @@ final class AppModel: ObservableObject {
     private let parallel = ProcessInfo.processInfo.activeProcessorCount >= 6 ? 2 : 1
     private var toastTask: Task<Void, Never>?
 
-    init() {
+    private let sessionURL: URL?
+    private var saver: AnyCancellable?
+    private var quitObserver: NSObjectProtocol?
+    var undoOverride: UndoManager?   // testy
+    private var undo: UndoManager? { undoOverride ?? (NSApp?.mainWindow ?? NSApp?.windows.first { $0.isVisible && $0.canBecomeMain })?.undoManager }
+
+    /// `sessionURL` = nil wyłącza zapis (podglądy interfejsu w testach).
+    init(sessionURL: URL? = nil) {
+        self.sessionURL = sessionURL
         let d = UserDefaults.standard
         numbering = Numbering(rawValue: d.string(forKey: "numbering") ?? "") ?? .dot
         dateStyle = DateStyle(rawValue: d.string(forKey: "dateStyle") ?? "") ?? .words
         ending = LineEnding(rawValue: d.string(forKey: "ending") ?? "") ?? .semicolon
-        startAt = max(1, d.integer(forKey: "startAt"))
         header = d.object(forKey: "header") as? Bool ?? true
         lowercaseStart = d.bool(forKey: "lowercaseStart")
         aiMode = AIMode(rawValue: d.string(forKey: "aiMode") ?? "") ?? .off
+        guard sessionURL != nil else { return }
+        restoreSession()
+        saver = objectWillChange
+            .debounce(for: .seconds(0.8), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.saveSession() }
+        quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveSession() }
+        }
     }
 
     private func save(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
@@ -92,6 +134,18 @@ final class AppModel: ObservableObject {
     var renderedList: String { ListFormatter.render(items.map(\.entry), options: options) }
     var reviewCount: Int { items.filter(\.needsReview).count }
     var busyCount: Int { items.filter(\.isBusy).count }
+    var unreadCount: Int { items.filter(\.isUnread).count }
+
+    /// Powody, dla których lista nie jest jeszcze gotowa do wklejenia. Puste = gotowa.
+    var unfinished: [String] {
+        let empty = items.filter { !$0.isUnread && !$0.hasTitle }.count
+        let review = reviewCount - empty
+        var out: [String] = []
+        if unreadCount > 0 { out.append("\(plural(unreadCount, "plik jest", "pliki są", "plików jest")) jeszcze w trakcie odczytu") }
+        if empty > 0 { out.append("\(plural(empty, "pozycja nie ma", "pozycje nie mają", "pozycji nie ma")) opisu") }
+        if review > 0 { out.append("\(plural(review, "pozycja czeka", "pozycje czekają", "pozycji czeka")) na sprawdzenie") }
+        return out
+    }
     var selected: Attachment? { items.first { $0.id == selection } }
 
     func index(_ id: UUID) -> Int? { items.firstIndex { $0.id == id } }
@@ -101,14 +155,15 @@ final class AppModel: ObservableObject {
         ListFormatter.describe(item.entry, style: dateStyle, lowercaseStart: lowercaseStart)
     }
 
-    /// Edycja pola przez użytkownika = pozycja sprawdzona.
+    /// Edycja nie gasi ostrzeżenia — robi to dopiero „Sprawdzone".
     func binding(_ id: UUID, _ key: WritableKeyPath<Attachment, String>) -> Binding<String> {
-        Binding(get: { [weak self] in
+        let field: Attachment.Field = key == \Attachment.title ? .title : key == \Attachment.dateText ? .dateText : .detail
+        return Binding(get: { [weak self] in
             self?.items.first { $0.id == id }?[keyPath: key] ?? ""
         }, set: { [weak self] value in
             guard let self, let i = self.index(id), self.items[i][keyPath: key] != value else { return }
             self.items[i][keyPath: key] = value
-            self.items[i].reviewed = true
+            self.items[i].edited.insert(field)
         })
     }
 
@@ -146,27 +201,31 @@ final class AppModel: ObservableObject {
             var isDir: ObjCBool = false
             FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
             if isDir.boolValue {
-                let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-                while let f = e?.nextObject() as? URL { files.append(f) }
+                let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+                while let f = e?.nextObject() as? URL {
+                    if (try? f.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory != true { files.append(f) }
+                }
             } else {
                 files.append(url)
             }
         }
-        let known = Set(items.map { $0.url.standardizedFileURL })
-        let fresh = files
-            .filter { PageLoader.supportedExtensions.contains($0.pathExtension.lowercased()) }
-            .filter { !known.contains($0.standardizedFileURL) }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        let skipped = files.count - fresh.count
-        guard !fresh.isEmpty else {
-            if !files.isEmpty { show("Te pliki są już na liście albo to nie skany (PDF, JPG, PNG, HEIC).") }
-            return
+        var known = Set(items.map { $0.url.standardizedFileURL })
+        var fresh: [URL] = [], left: [SkippedFile] = []
+        for f in files.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+            if !PageLoader.supportedExtensions.contains(f.pathExtension.lowercased()) {
+                left.append(SkippedFile(name: f.lastPathComponent, reason: .unsupported))
+            } else if !known.insert(f.standardizedFileURL).inserted {
+                left.append(SkippedFile(name: f.lastPathComponent, reason: .duplicate))
+            } else {
+                fresh.append(f)
+            }
         }
+        skipped = left
+        guard !fresh.isEmpty else { return }
         let newItems = fresh.map { Attachment(url: $0) }
         items.append(contentsOf: newItems)
         if selection == nil { selection = newItems.first?.id }
         queue.append(contentsOf: newItems.map(\.id))
-        if skipped > 0 { show("Pominięto \(plural(skipped, "plik", "pliki", "plików")) — duplikaty albo nieobsługiwany format.") }
         pump()
     }
 
@@ -191,6 +250,7 @@ final class AppModel: ObservableObject {
         var suggestion: Suggestion
         var preview: Data?
         var thumbnail: CGImage
+        var bookmark: Data?
     }
 
     nonisolated private static func analyze(_ url: URL, page: Int) throws -> Analysis {
@@ -202,128 +262,233 @@ final class AppModel: ObservableObject {
                         text: text,
                         suggestion: Classifier.classify(text),
                         preview: PageLoader.jpeg(page, maxSide: 1568, quality: 0.75),
-                        thumbnail: PageLoader.downscale(page, maxSide: 120))
+                        thumbnail: PageLoader.downscale(page, maxSide: 120),
+                        bookmark: try? url.bookmarkData())
     }
 
-    private func process(_ id: UUID, forceAI: Bool = false) async {
+    /// Sam obraz strony, bez rozpoznawania.
+    nonisolated private static func render(_ url: URL, page: Int, orientation: CGImagePropertyOrientation) throws -> (preview: Data?, thumbnail: CGImage, pageCount: Int) {
+        let loaded = try PageLoader.load(url, page: page, maxSide: 1568)
+        let image = PageLoader.upright(loaded.image, orientation)
+        return (PageLoader.jpeg(image, maxSide: 1568, quality: 0.75), PageLoader.downscale(image, maxSide: 120), loaded.pageCount)
+    }
+
+    private static func thumbnail(_ image: CGImage) -> NSImage {
+        NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    /// Indeks pozycji, o ile nadal trwa ten sam odczyt (nie cofnięto go ani nie zaczęto nowego).
+    private func current(_ id: UUID, _ run: Int) -> Int? {
+        guard let i = index(id), items[i].run == run else { return nil }
+        return i
+    }
+
+    private func process(_ id: UUID) async {
         guard let i = index(id) else { return }
+        if items[i].phase == .restoring { return await restorePreview(id) }
+        guard items[i].phase == .waiting else { return }
         items[i].phase = .reading
-        let url = items[i].url, page = items[i].pageIndex
+        let url = items[i].url, page = items[i].pageIndex, run = items[i].run
         let result = await Task.detached(priority: .userInitiated) { () -> Result<Analysis, Error> in
             Result { try Self.analyze(url, page: page) }
         }.value
 
-        guard let j = index(id) else { return }
+        guard let j = current(id, run) else { return }
         switch result {
         case let .failure(error):
             items[j].phase = .failed(error.localizedDescription)
-            return
         case let .success(a):
             let s = a.suggestion
             items[j].pageCount = a.pageCount
-            items[j].ocrText = a.text.plainText
-            items[j].preview = a.preview
-            items[j].thumbnail = NSImage(cgImage: a.thumbnail, size: NSSize(width: a.thumbnail.width, height: a.thumbnail.height))
-            items[j].title = s.title
-            items[j].dateText = s.date.map(PLDate.shortNumeric) ?? ""
-            items[j].detail = s.detail
+            items[j].bookmark = a.bookmark
+            items[j].orientation = a.text.orientation
+            items[j].fileMissing = false
+            items[j].thumbnail = Self.thumbnail(a.thumbnail)
+            if items[j].viewedPage == page { items[j].preview = a.preview }
+            fill(j, title: s.title, date: s.date.map(PLDate.shortNumeric) ?? "", detail: s.detail)
             items[j].reasons = s.reasons
             items[j].source = .local
-            items[j].reviewed = false
             items[j].aiNote = nil
 
-            let wantsAI = forceAI || aiMode == .all || (aiMode == .flagged && !s.reasons.isEmpty)
+            let wantsAI = items[j].forceAI || aiMode == .all || (aiMode == .flagged && !s.reasons.isEmpty)
+            items[j].forceAI = false
             if wantsAI, let jpeg = a.preview {
-                await askAI(id, jpeg: jpeg, text: a.text.plainText)
+                await askAI(id, run: run, jpeg: jpeg, text: a.text.plainText)
             }
-            if let k = index(id) { items[k].phase = .done }
+            if let k = current(id, run) { items[k].phase = .done }
         }
     }
 
-    private func askAI(_ id: UUID, jpeg: Data, text: String) async {
+    /// Wpisuje odczytane wartości tylko w pola, których użytkownik nie zmienił.
+    private func fill(_ i: Int, title: String, date: String, detail: String) {
+        if !items[i].edited.contains(.title) { items[i].title = title }
+        if !items[i].edited.contains(.dateText) { items[i].dateText = date }
+        if !items[i].edited.contains(.detail) { items[i].detail = detail }
+    }
+
+    private func askAI(_ id: UUID, run: Int, jpeg: Data, text: String) async {
         guard let key = Keychain.load() else {
-            if let k = index(id) { items[k].aiNote = AIError.noKey.localizedDescription }
+            if let k = current(id, run) { items[k].aiNote = AIError.noKey.localizedDescription }
             return
         }
-        if let k = index(id) { items[k].phase = .asking }
+        if let k = current(id, run) { items[k].phase = .asking }
         do {
             let ai = try await ClaudeClient.describe(jpeg: jpeg, ocrText: text, apiKey: key)
-            guard let k = index(id) else { return }
-            items[k].title = ai.opis
-            items[k].dateText = PLDate.parseUser(ai.data).map(PLDate.shortNumeric) ?? ai.data
-            items[k].detail = ai.dopisek
+            guard let k = current(id, run) else { return }
+            fill(k, title: ai.opis, date: PLDate.parseUser(ai.data).map(PLDate.shortNumeric) ?? ai.data, detail: ai.dopisek)
             items[k].reasons = ai.pewny ? [] : [ai.uwagi.isEmpty ? "AI nie jest pewna tego opisu." : ai.uwagi]
             items[k].source = .ai
         } catch {
-            if let k = index(id) { items[k].aiNote = error.localizedDescription }
+            if let k = current(id, run) { items[k].aiNote = error.localizedDescription }
         }
     }
 
-    func reanalyze(_ id: UUID, page: Int? = nil) {
+    /// Pokazuje inną stronę pliku. Opisu nie zmienia.
+    func showPage(_ id: UUID, _ page: Int) {
+        guard let i = index(id), (0..<items[i].pageCount).contains(page), page != items[i].viewedPage else { return }
+        items[i].viewedPage = page
+        let url = items[i].url, orientation = items[i].orientation
+        Task {
+            let r = await Task.detached(priority: .userInitiated) { try? Self.render(url, page: page, orientation: orientation) }.value
+            guard let k = index(id), items[k].viewedPage == page else { return }
+            if let r { items[k].preview = r.preview } else { show("Nie udało się wczytać tej strony.", .error) }
+        }
+    }
+
+    /// Nowy odczyt zastępuje opis, także poprawiony ręcznie — dlatego można go cofnąć.
+    func reanalyze(_ id: UUID, page: Int? = nil, withAI: Bool = false) {
         guard let i = index(id), !items[i].isBusy else { return }
+        let hadWork = !items[i].edited.isEmpty || items[i].reviewed
+        registerFieldsUndo(id, "ponownego odczytu")
         if let page { items[i].pageIndex = max(0, min(page, items[i].pageCount - 1)) }
+        items[i].viewedPage = items[i].pageIndex
+        items[i].edited = []
+        items[i].reviewed = false
+        items[i].forceAI = withAI
+        items[i].run += 1
         items[i].phase = .waiting
         queue.append(id)
+        if hadWork { show("Odczytuję opis na nowo. ⌘Z przywróci poprzedni.", .info) }
         pump()
     }
 
-    func describeWithAI(_ id: UUID) {
-        guard let i = index(id), !items[i].isBusy else { return }
-        items[i].phase = .waiting
-        running += 1
-        Task {
-            await process(id, forceAI: true)
-            running -= 1
-            pump()
+    // MARK: - Cofanie
+
+    private struct Fields {
+        var title: String, dateText: String, detail: String
+        var reasons: [String], reviewed: Bool, edited: Set<Attachment.Field>
+        var source: Attachment.Source, pageIndex: Int, phase: Attachment.Phase
+    }
+
+    private func registerFieldsUndo(_ id: UUID, _ name: String) {
+        guard let i = index(id) else { return }
+        let a = items[i]
+        let old = Fields(title: a.title, dateText: a.dateText, detail: a.detail, reasons: a.reasons, reviewed: a.reviewed,
+                         edited: a.edited, source: a.source, pageIndex: a.pageIndex, phase: a.isBusy ? .done : a.phase)
+        undo?.registerUndo(withTarget: self) { m in
+            MainActor.assumeIsolated {
+                m.registerFieldsUndo(id, name)
+                m.setFields(id, old)
+            }
         }
+        undo?.setActionName(name)
+    }
+
+    private func setFields(_ id: UUID, _ f: Fields) {
+        guard let i = index(id) else { return }
+        items[i].run += 1   // trwający odczyt nie może nadpisać przywróconego opisu
+        items[i].title = f.title; items[i].dateText = f.dateText; items[i].detail = f.detail
+        items[i].reasons = f.reasons; items[i].reviewed = f.reviewed; items[i].edited = f.edited
+        items[i].source = f.source; items[i].pageIndex = f.pageIndex; items[i].phase = f.phase
+        showPage(id, f.pageIndex)
+    }
+
+    /// Podmienia całą listę (kolejność, usunięcie, nowa lista) z możliwością cofnięcia.
+    /// Opisy zmienione po operacji zostają — cofamy tylko skład i kolejność.
+    private func setList(_ new: [Attachment], startAt newStart: Int? = nil, _ name: String) {
+        let old = items, oldStart = startAt
+        undo?.registerUndo(withTarget: self) { m in
+            MainActor.assumeIsolated {
+                let live = Dictionary(uniqueKeysWithValues: m.items.map { ($0.id, $0) })
+                m.setList(old.map { live[$0.id] ?? $0 }, startAt: oldStart, name)
+            }
+        }
+        undo?.setActionName(name)
+        let present = Set(items.map(\.id))
+        items = new
+        if let newStart { startAt = newStart }
+        // Pozycja przywrócona w trakcie odczytu musi zostać odczytana od nowa.
+        for i in items.indices where !present.contains(items[i].id) && items[i].isBusy {
+            items[i].run += 1
+            if items[i].isUnread { items[i].phase = .waiting }
+            queue.append(items[i].id)
+        }
+        let ids = Set(items.map(\.id))
+        queue.removeAll { !ids.contains($0) }
+        if selection.map({ !ids.contains($0) }) ?? true { selection = items.first?.id }
+        pump()
     }
 
     // MARK: - Porządkowanie
 
     func move(from source: IndexSet, to destination: Int) {
-        items.move(fromOffsets: source, toOffset: destination)
+        var new = items
+        new.move(fromOffsets: source, toOffset: destination)
+        setList(new, "zmiany kolejności")
     }
 
     func moveSelected(by offset: Int) {
-        guard let id = selection, let i = index(id) else { return }
-        let target = i + offset
-        guard items.indices.contains(target) else { return }
-        items.swapAt(i, target)
+        guard let id = selection, let i = index(id), items.indices.contains(i + offset) else { return }
+        var new = items
+        new.swapAt(i, i + offset)
+        setList(new, "zmiany kolejności")
     }
 
     func sortByName() {
-        items.sort { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
+        setList(items.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }, "sortowania")
     }
 
     /// Chronologicznie; pozycje bez rozpoznanej daty na końcu, w dotychczasowej kolejności.
     func sortByDate() {
         let keyed = items.enumerated().map { ($0.offset, $0.element, PLDate.parseUser($0.element.dateText)) }
-        items = keyed.sorted { a, b in
+        setList(keyed.sorted { a, b in
             switch (a.2, b.2) {
             case let (x?, y?): return x == y ? a.0 < b.0 : x < y
             case (_?, nil): return true
             case (nil, _?): return false
             default: return a.0 < b.0
             }
-        }.map(\.1)
+        }.map(\.1), "sortowania")
     }
 
     func remove(_ id: UUID) {
         guard let i = index(id) else { return }
-        items.remove(at: i)
-        queue.removeAll { $0 == id }
-        if selection == id { selection = items.indices.contains(i) ? items[i].id : items.last?.id }
+        var new = items
+        new.remove(at: i)
+        if selection == id { selection = new.indices.contains(i) ? new[i].id : new.last?.id }
+        setList(new, "usunięcia z listy")
     }
 
-    func removeAll() {
-        items.removeAll()
-        queue.removeAll()
-        selection = nil
+    /// Pyta i zaczyna pustą listę dla następnego pisma.
+    func newList() {
+        guard !items.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "Zacząć nową listę?"
+        alert.informativeText = "Obecna lista (\(plural(items.count, "pozycja", "pozycje", "pozycji"))) zniknie z programu. Pliki na dysku zostaną nietknięte. Do zamknięcia programu możesz to cofnąć skrótem ⌘Z."
+        alert.addButton(withTitle: "Nowa lista")
+        alert.addButton(withTitle: "Anuluj")
+        if alert.runModal() == .alertFirstButtonReturn { clearList() }
+    }
+
+    func clearList() {
+        setList([], startAt: 1, "nowej listy")
+        skipped = []
         pane = .document
     }
 
     func markReviewed() {
-        guard let id = selection, let i = index(id) else { return }
+        guard let id = selection, let i = index(id), !items[i].isUnread else { return }
+        guard items[i].hasTitle else { return show("Najpierw wpisz opis tej pozycji.", .error) }
         items[i].reviewed = true
         selectNextToReview()
     }
@@ -340,17 +505,37 @@ final class AppModel: ObservableObject {
 
     // MARK: - Eksport
 
+    /// Przed oddaniem niegotowej listy pyta wprost. true = można kontynuować.
+    private func confirmUnfinished(_ verb: String) -> Bool {
+        let problems = unfinished
+        guard !problems.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Lista nie jest jeszcze gotowa"
+        alert.informativeText = problems.joined(separator: ",\n").capitalizedFirst + "."
+        let canShow = reviewCount > 0
+        alert.addButton(withTitle: canShow ? "Pokaż pozycje" : "Poczekam")
+        alert.addButton(withTitle: "\(verb) mimo to")
+        if canShow { alert.addButton(withTitle: "Anuluj") }
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: return true
+        case .alertFirstButtonReturn: if canShow { selectNextToReview() }; return false
+        default: return false
+        }
+    }
+
     func copyList() {
         guard !items.isEmpty else { return }
+        let ready = unfinished.isEmpty
+        guard confirmUnfinished("Kopiuj") else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(renderedList, forType: .string)
-        var message = "Skopiowano listę — \(plural(items.count, "pozycja", "pozycje", "pozycji"))."
-        if reviewCount > 0 { message += " \(reviewCount) wciąż do sprawdzenia." }
-        show(message)
+        let count = plural(items.count, "pozycja", "pozycje", "pozycji")
+        show(ready ? "Skopiowano listę — \(count)." : "Skopiowano niegotową listę — \(count).", ready ? .success : .info)
     }
 
     func saveList() {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, confirmUnfinished("Zapisz") else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         panel.nameFieldStringValue = "Załączniki.txt"
@@ -360,8 +545,63 @@ final class AppModel: ObservableObject {
             try renderedList.write(to: url, atomically: true, encoding: .utf8)
             show("Zapisano \(url.lastPathComponent).")
         } catch {
-            show("Nie udało się zapisać pliku: \(error.localizedDescription)")
+            show("Nie udało się zapisać pliku: \(error.localizedDescription)", .error)
         }
+    }
+
+    // MARK: - Autozapis
+
+    private var saveFailed = false
+
+    func saveSession() {
+        guard let sessionURL else { return }
+        let saved = SavedSession(startAt: startAt, items: items.map { a in
+            SavedSession.Item(path: a.url.path, bookmark: a.bookmark, pageIndex: a.pageIndex, pageCount: a.pageCount,
+                              orientation: a.orientation.rawValue, title: a.title, dateText: a.dateText, detail: a.detail,
+                              reasons: a.reasons, reviewed: a.reviewed, fromAI: a.source == .ai,
+                              edited: a.edited.map(\.rawValue), analyzed: a.phase == .done || a.phase == .restoring)
+        })
+        do {
+            try SessionStore.save(saved, to: sessionURL)
+            saveFailed = false
+        } catch where !saveFailed {
+            saveFailed = true   // mówimy raz, nie przy każdej zmianie
+            show("Lista nie zapisuje się automatycznie: \(error.localizedDescription)", .error)
+        } catch {}
+    }
+
+    private func restoreSession() {
+        guard let sessionURL, let saved = SessionStore.load(sessionURL), !saved.items.isEmpty else { return }
+        startAt = max(1, saved.startAt)
+        items = saved.items.map { s in
+            var a = Attachment(url: SessionStore.resolve(s))
+            a.bookmark = s.bookmark
+            a.pageIndex = s.pageIndex; a.viewedPage = s.pageIndex; a.pageCount = max(1, s.pageCount)
+            a.orientation = CGImagePropertyOrientation(rawValue: s.orientation) ?? .up
+            a.title = s.title; a.dateText = s.dateText; a.detail = s.detail
+            a.reasons = s.reasons; a.reviewed = s.reviewed
+            a.source = s.fromAI ? .ai : .local
+            a.edited = Set(s.edited.compactMap(Attachment.Field.init(rawValue:)))
+            a.phase = s.analyzed ? .restoring : .waiting
+            return a
+        }
+        selection = items.first?.id
+        queue = items.map(\.id)
+        show("Przywrócono ostatnią listę — \(plural(items.count, "pozycja", "pozycje", "pozycji")).", .info)
+        pump()
+    }
+
+    private func restorePreview(_ id: UUID) async {
+        guard let i = index(id) else { return }
+        let url = items[i].url, page = items[i].viewedPage, orientation = items[i].orientation, run = items[i].run
+        let r = await Task.detached(priority: .utility) { try? Self.render(url, page: page, orientation: orientation) }.value
+        guard let k = current(id, run) else { return }
+        items[k].phase = .done
+        items[k].fileMissing = r == nil
+        guard let r else { return }
+        items[k].thumbnail = Self.thumbnail(r.thumbnail)
+        items[k].pageCount = r.pageCount
+        if items[k].viewedPage == page { items[k].preview = r.preview }
     }
 
     // MARK: - Klucz API
@@ -379,11 +619,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - Komunikaty
 
-    func show(_ message: String) {
+    func show(_ message: String, _ kind: Toast.Kind = .success) {
         toastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) { toast = message }
+        withAnimation(.easeOut(duration: 0.2)) { toast = Toast(text: message, kind: kind) }
         toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            try? await Task.sleep(nanoseconds: kind == .error ? 7_000_000_000 : 3_500_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeIn(duration: 0.2)) { self?.toast = nil }
         }

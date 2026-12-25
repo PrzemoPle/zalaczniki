@@ -3,7 +3,7 @@ import SwiftUI
 @main
 struct ZalacznikiApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel()
+    @StateObject private var model = AppModel(sessionURL: SessionStore.defaultURL)
 
     init() {
         // Ścieżki z wiersza poleceń obsługujemy sami (ContentView.onAppear). Gdyby AppKit
@@ -20,6 +20,7 @@ struct ZalacznikiApp: App {
                 Button("O aplikacji \(AppInfo.name)", action: AboutWindow.show)
             }
             CommandGroup(replacing: .newItem) {
+                Button("Nowa lista…", action: model.newList).keyboardShortcut("n")
                 Button("Dodaj pliki…", action: model.openPanel).keyboardShortcut("o")
             }
             CommandGroup(replacing: .saveItem) {

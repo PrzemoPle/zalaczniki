@@ -37,10 +37,21 @@ Załączniki:
 
 ![Gotowa lista z opcjami formatu](docs/lista.png)
 
+## Praca nie ginie
+
+- Lista zapisuje się sama i wraca po ponownym otwarciu programu, także gdy plik zmienił nazwę lub folder.
+- ⌘Z cofa usunięcie, sortowanie, zmianę kolejności, ponowny odczyt i „Nowa lista" (⌘N).
+- Pola poprawione ręcznie nie są nadpisywane przez trwający odczyt.
+- Ostrzeżenie znika dopiero po „Sprawdzone" (⌘↩), a kopiowanie niegotowej listy wymaga potwierdzenia.
+- Pliki, których nie dało się dodać (np. `.docx`), są wymienione z nazwy, dopóki nie zamkniesz komunikatu.
+
 ## Prywatność
 
 Domyślnie **wszystko dzieje się na komputerze** — tekst odczytuje wbudowany w macOS silnik Apple Vision,
 a rozpoznawanie to lokalne reguły. Skany nie opuszczają dysku.
+
+Bieżąca lista (ścieżki plików, opisy, daty, dopiski — bez treści dokumentów) leży w
+`~/Library/Application Support/Zalaczniki/sesja.json`, czytelna tylko dla właściciela konta. „Nowa lista" ją czyści.
 
 Opcjonalnie, w Ustawieniach (⌘,), można włączyć opis trudnych dokumentów przez model Claude (Anthropic) —
 wtedy obraz pierwszej strony i odczytany tekst trafiają do API. Tryb jest domyślnie wyłączony, bo decyzja
@@ -70,9 +81,10 @@ Wystarczą Command Line Tools (bez Xcode, bez zależności):
 Profil notaryzacji zakłada się raz:
 `xcrun notarytool store-credentials zalaczniki --apple-id … --team-id …` (hasło do aplikacji z account.apple.com).
 
-## Testy rozpoznawania
+## Testy
 
 ```
+./scripts/testuj.sh                              # testy automatyczne: rozpoznawanie, daty, format, ochrona pracy
 swift tests/MakeSamples.swift tests/samples      # syntetyczne skany polskich dokumentów (dane zmyślone)
 swiftc -O -swift-version 5 -runtime-compatibility-version none -target arm64-apple-macos12.3 \
   Sources/Core/*.swift tests/Probe.swift -o build/probe

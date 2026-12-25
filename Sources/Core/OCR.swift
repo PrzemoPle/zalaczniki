@@ -26,8 +26,14 @@ struct LoadedPage {
 }
 
 enum LoadError: LocalizedError {
-    case unreadable
-    var errorDescription: String? { "Nie udało się otworzyć pliku." }
+    case unreadable, locked, missing
+    var errorDescription: String? {
+        switch self {
+        case .unreadable: return "Nie udało się otworzyć pliku — może być uszkodzony."
+        case .locked: return "Plik jest zabezpieczony hasłem. Otwórz go w Podglądzie, wyeksportuj bez hasła i dodaj tę kopię."
+        case .missing: return "Nie ma już pliku w tym miejscu — mógł zostać usunięty albo przeniesiony."
+        }
+    }
 }
 
 enum PageLoader {
@@ -35,9 +41,11 @@ enum PageLoader {
 
     /// Renderuje wskazaną stronę (od 0) tak, by dłuższy bok miał `maxSide` pikseli.
     static func load(_ url: URL, page index: Int, maxSide: CGFloat = 2400) throws -> LoadedPage {
+        guard FileManager.default.fileExists(atPath: url.path) else { throw LoadError.missing }
         if url.pathExtension.lowercased() == "pdf" {
-            guard let doc = PDFDocument(url: url), doc.pageCount > 0,
-                  let page = doc.page(at: min(index, doc.pageCount - 1)) else { throw LoadError.unreadable }
+            guard let doc = PDFDocument(url: url) else { throw LoadError.unreadable }
+            if doc.isLocked { throw LoadError.locked }
+            guard doc.pageCount > 0, let page = doc.page(at: min(index, doc.pageCount - 1)) else { throw LoadError.unreadable }
             let image = try render(page, maxSide: maxSide)
             return LoadedPage(image: image, pageCount: doc.pageCount, embeddedText: page.string)
         }
@@ -217,9 +225,14 @@ enum OCR {
         return rows.flatMap { $0.sorted { ($0.box?.minX ?? 0) < ($1.box?.minX ?? 0) } }
     }
 
+    /// Warstwa z wadliwym kodowaniem („Pozna?iu"): pytajniki w środku wyrazów. Wtedy czytamy obraz sami.
+    private static func isGarbled(_ text: String) -> Bool {
+        text.contains("\u{FFFD}") || Re("\\p{L}\\?\\p{L}").all(in: text).count >= 3
+    }
+
     /// Tekst z warstwy PDF (dokumenty „cyfrowe" albo skany z OCR skanera).
     static func fromEmbedded(_ text: String?) -> PageText? {
-        guard let text, text.letterCount >= 80 else { return nil }
+        guard let text, text.letterCount >= 80, !isGarbled(text) else { return nil }
         let lines = Fold.sanitize(text).components(separatedBy: .newlines)
             .map { $0.trimmed }.filter { !$0.isEmpty }
             .map { TextLine(text: $0, box: nil, confidence: 1) }

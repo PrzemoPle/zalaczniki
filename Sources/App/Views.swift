@@ -31,9 +31,13 @@ struct ContentView: View {
         .onAppear {
             // Pliki podane przy uruchomieniu (open -a Załączniki plik.pdf …).
             let paths = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
-            if !paths.isEmpty { model.add(paths.map { URL(fileURLWithPath: $0) }) }
+            if !paths.isEmpty, !Self.openedArguments {
+                Self.openedArguments = true
+                model.add(paths.map { URL(fileURLWithPath: $0) })
+            }
         }
     }
+    private static var openedArguments = false
 
     @ViewBuilder private var dropOverlay: some View {
         if dropTargeted && !model.items.isEmpty {
@@ -74,7 +78,7 @@ struct WindowToolbar: ToolbarContent {
                 Button("Sortuj według nazw plików", action: model.sortByName)
                 Button("Sortuj według dat dokumentów", action: model.sortByDate)
                 Divider()
-                Button("Usuń wszystkie z listy", action: model.removeAll)
+                Button("Nowa lista…", action: model.newList)
             } label: {
                 Label("Więcej", systemImage: "ellipsis.circle")
             }
@@ -120,6 +124,7 @@ struct EmptyStateView: View {
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .padding(.top, 6)
+            SkippedNotice().frame(maxWidth: 460)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -146,7 +151,7 @@ struct SidebarView: View {
                     .tag(item.id)
                     .contextMenu {
                         Button("Pokaż w Finderze") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-                        Button("Odczytaj ponownie") { model.reanalyze(item.id) }
+                        Button("Odczytaj ponownie") { model.reanalyze(item.id, page: item.pageIndex) }
                         Divider()
                         Button("Usuń z listy") { model.remove(item.id) }
                     }
@@ -157,7 +162,12 @@ struct SidebarView: View {
         .onDeleteCommand {
             if let id = model.selection { model.remove(id) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { SidebarFooter() }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                SkippedNotice().padding(10)
+                SidebarFooter()
+            }
+        }
         .frame(minWidth: 320, idealWidth: 360)
     }
 }
@@ -176,7 +186,7 @@ struct AttachmentRow: View {
                         .font(.body.monospacedDigit())
                         .foregroundColor(.secondary)
                     Text(rowText)
-                        .foregroundColor(item.title.isEmpty && item.isBusy ? .secondary : .primary)
+                        .foregroundColor(item.title.isEmpty && item.isUnread ? .secondary : .primary)
                         .lineLimit(3)
                 }
                 Text(item.fileName)
@@ -196,7 +206,7 @@ struct AttachmentRow: View {
         switch item.phase {
         case .waiting where item.title.isEmpty: return "Czeka w kolejce…"
         case .reading where item.title.isEmpty: return "Odczytuję pierwszą stronę…"
-        case .failed: return "Nie udało się odczytać pliku"
+        case .failed where !item.hasTitle: return "Nie udało się odczytać pliku"
         default: return line
         }
     }
@@ -230,9 +240,9 @@ struct StatusMark: View {
                 ProgressView().controlSize(.small).help("Odczytuję")
             case .asking:
                 ProgressView().controlSize(.small).help("Pytam AI o opis")
-            case .failed:
+            case .failed where !(item.reviewed && item.hasTitle):
                 Image(systemName: "xmark.octagon.fill").foregroundColor(.red).help("Nie udało się odczytać pliku")
-            case .done:
+            case .failed, .done, .restoring:
                 if item.needsReview {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange).help("Do sprawdzenia")
                 } else if item.reviewed {
@@ -251,9 +261,9 @@ struct SidebarFooter: View {
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 10) {
-                if model.busyCount > 0 {
+                if model.unreadCount > 0 {
                     ProgressView().controlSize(.small)
-                    Text("Odczytuję \(model.items.count - model.busyCount + 1) z \(model.items.count)…")
+                    Text("Odczytuję \(model.items.count - model.unreadCount + 1) z \(model.items.count)…")
                         .lineLimit(1)
                 } else {
                     Text(plural(model.items.count, "załącznik", "załączniki", "załączników"))
@@ -309,10 +319,13 @@ struct DocumentDetail: View {
                 header
                 if case let .failed(message) = item.phase {
                     Banner(kind: .error, title: "Nie udało się odczytać pliku", lines: [message]) {
-                        Button("Spróbuj ponownie") { model.reanalyze(item.id) }
+                        VStack(alignment: .trailing, spacing: 6) {
+                            Button("Spróbuj ponownie") { model.reanalyze(item.id, page: item.pageIndex) }
+                            if item.hasTitle && !item.reviewed { Button("Sprawdzone", action: model.markReviewed) }
+                        }
                     }
                 } else if item.needsReview {
-                    Banner(kind: .warning, title: "Do sprawdzenia", lines: item.reasons) {
+                    Banner(kind: .warning, title: "Do sprawdzenia", lines: item.hasTitle ? item.reasons : ["Pozycja nie ma opisu."] + item.reasons) {
                         Button("Sprawdzone", action: model.markReviewed)
                             .keyboardShortcut(.return, modifiers: .command)
                             .help("Oznacz jako sprawdzone i przejdź do następnej pozycji (⌘↩)")
@@ -326,7 +339,8 @@ struct DocumentDetail: View {
             }
             .padding(20)
             Divider()
-            PagePreview(data: item.preview, busy: item.isBusy)
+            PagePreview(data: item.preview, busy: item.isBusy,
+                        problem: item.fileMissing ? LoadError.missing.localizedDescription + " Opis został zachowany." : nil)
         }
         .id(item.id)
     }
@@ -345,19 +359,30 @@ struct DocumentDetail: View {
             }
             Spacer()
             if item.pageCount > 1 {
-                Stepper("Strona \(item.pageIndex + 1) z \(item.pageCount)",
-                        onIncrement: { model.reanalyze(item.id, page: item.pageIndex + 1) },
-                        onDecrement: { model.reanalyze(item.id, page: item.pageIndex - 1) })
-                    .disabled(item.isBusy)
-                    .help("Odczytaj opis z innej strony — gdy pierwsza jest np. okładką")
+                if item.viewedPage != item.pageIndex {
+                    Button("Odczytaj tę stronę") { model.reanalyze(item.id, page: item.viewedPage) }.fixedSize()
+                        .disabled(item.isBusy)
+                        .help("Zastąpi obecny opis odczytanym z tej strony (można cofnąć: ⌘Z)")
+                }
+                HStack(spacing: 6) {
+                    Button { model.showPage(item.id, item.viewedPage - 1) } label: { Image(systemName: "chevron.left") }
+                        .disabled(item.viewedPage == 0)
+                        .accessibilityLabel("Poprzednia strona")
+                    Text("Strona \(item.viewedPage + 1) z \(item.pageCount)").monospacedDigit()
+                    Button { model.showPage(item.id, item.viewedPage + 1) } label: { Image(systemName: "chevron.right") }
+                        .disabled(item.viewedPage + 1 >= item.pageCount)
+                        .accessibilityLabel("Następna strona")
+                }
+                .fixedSize()
+                .help("Przeglądanie stron nie zmienia opisu")
             }
             Menu {
                 Button("Otwórz plik") { NSWorkspace.shared.open(item.url) }
                 Button("Pokaż w Finderze") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
                 Divider()
-                Button("Odczytaj ponownie") { model.reanalyze(item.id) }
+                Button("Odczytaj ponownie") { model.reanalyze(item.id, page: item.pageIndex) }
                 if model.hasAPIKey {
-                    Button("Opisz przez AI") { model.describeWithAI(item.id) }
+                    Button("Opisz przez AI") { model.reanalyze(item.id, withAI: true) }
                 }
                 Divider()
                 Button("Przesuń wyżej") { model.moveSelected(by: -1) }
@@ -392,7 +417,6 @@ struct DocumentDetail: View {
                     .textFieldStyle(.roundedBorder)
             }
         }
-        .disabled(item.phase == .reading || item.phase == .asking)
     }
 
     private var resultLine: some View {
@@ -473,6 +497,7 @@ struct Banner<Actions: View>: View {
 struct PagePreview: View {
     let data: Data?
     let busy: Bool
+    var problem: String?
     // @State to w SDK macOS 27 makro dostępne tylko z Xcode — używamy typu State wprost.
     private let imageState = State<NSImage?>(initialValue: nil)
     private var image: NSImage? { imageState.wrappedValue }
@@ -500,7 +525,10 @@ struct PagePreview: View {
                     Text("Odczytuję dokument…").foregroundColor(.secondary)
                 }
             } else {
-                Text("Brak podglądu").foregroundColor(.secondary)
+                Text(problem ?? "Brak podglądu")
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
             }
         }
         .onAppear { imageState.wrappedValue = data.flatMap(NSImage.init(data:)) }
@@ -535,12 +563,10 @@ struct ListPane: View {
                 }
             }
 
-            if model.reviewCount > 0 || model.busyCount > 0 {
+            if !model.unfinished.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-                    Text(model.busyCount > 0
-                         ? "Część plików wciąż jest odczytywana."
-                         : "\(plural(model.reviewCount, "pozycja czeka", "pozycje czekają", "pozycji czeka")) na sprawdzenie.")
+                    Text(model.unfinished.joined(separator: ", ") + ".")
                     if model.reviewCount > 0 {
                         Button("Pokaż", action: model.selectNextToReview).buttonStyle(.link)
                     }
@@ -575,13 +601,59 @@ struct ListPane: View {
     }
 }
 
+// MARK: - Pominięte pliki
+
+/// Zostaje na ekranie, dopóki użytkownik go nie zamknie: brakujący załącznik nie może zniknąć po cichu.
+struct SkippedNotice: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        if !model.skipped.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Nie dodano: \(plural(model.skipped.count, "plik", "pliki", "plików"))").fontWeight(.semibold)
+                    group(.unsupported, "Nieobsługiwany format (zapisz jako PDF)")
+                    group(.duplicate, "Już są na liście")
+                }
+                Spacer(minLength: 4)
+                Button { model.skipped = [] } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Zamknij")
+            }
+            .font(.callout)
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder private func group(_ reason: SkippedFile.Reason, _ title: String) -> some View {
+        let names = model.skipped.filter { $0.reason == reason }.map(\.name)
+        if !names.isEmpty {
+            let shown = names.prefix(4).joined(separator: ", ")
+            Text("\(title): \(shown)\(names.count > 4 ? " i \(names.count - 4) więcej" : "")")
+                .fixedSize(horizontal: false, vertical: true)
+                .help(names.joined(separator: "\n"))
+        }
+    }
+}
+
 // MARK: - Komunikat
 
 struct ToastView: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        if let message = model.toast {
-            Label(message, systemImage: "checkmark.circle.fill")
+        if let toast = model.toast {
+            Label {
+                Text(toast.text)
+            } icon: {
+                switch toast.kind {
+                case .success: Image(systemName: "checkmark.circle.fill")
+                case .info: Image(systemName: "info.circle.fill")
+                case .error: Image(systemName: "xmark.octagon.fill").foregroundColor(.red)
+                }
+            }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(.regularMaterial, in: Capsule())

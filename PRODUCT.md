@@ -18,4 +18,4 @@ Polski, rzeczowy, kancelaryjny. Opisy w mianowniku, z polskimi znakami, bez dat 
 
 ## Założenia (wywnioskowane z briefu, do potwierdzenia)
 - Kolejność załączników = kolejność plików (sortowanie naturalne po nazwie), z możliwością przestawiania.
-- Brak zapisywania sesji między uruchomieniami — lista żyje do zamknięcia okna.
+- Od 1.2 lista zapisuje się sama i wraca po ponownym uruchomieniu (jedna bieżąca lista, bez zapisu osobnych spraw).

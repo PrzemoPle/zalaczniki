@@ -42,12 +42,14 @@ final class Classifier {
             reasons.append("Słaba jakość skanu — porównaj opis z podglądem.")
         }
 
-        var built = detectEmail() ?? strongPass() ?? anywherePass()
-        if built == nil, let weak = weakPass() {
-            built = weak
-            reasons.append("Rodzaj dokumentu rozpoznany z niepewnością.")
+        // Pismo („Szanowna Pani", „w odpowiedzi na") często tylko wspomina akt, wezwanie czy KRS,
+        // dlatego sprawdzamy je przed szukaniem fraz w treści.
+        var built = detectEmail() ?? strongPass() ?? letter()
+        if built == nil, let loose = anywherePass() ?? weakPass() {
+            built = loose
+            reasons.append("Rodzaj dokumentu ustalono z treści, a nie z tytułu — sprawdź, czy się zgadza.")
         }
-        if built == nil { built = letterOrHeading() }
+        if built == nil { built = headingFallback() }
 
         var s = built ?? Built(kind: "nieznany", title: "", detail: "")
         if s.title.isEmpty { reasons.append("Nie rozpoznano rodzaju dokumentu — wpisz opis.") }
@@ -57,7 +59,7 @@ final class Classifier {
         if date == nil {
             reasons.append("Nie znaleziono daty dokumentu.")
         } else if uncertain {
-            reasons.append("Na stronie jest kilka dat — sprawdź, czy wybrano właściwą.")
+            reasons.append("Nie ma pewności, która data jest datą dokumentu — sprawdź ją.")
         }
         s.title = s.title.collapsedSpaces
         return Suggestion(title: s.title, date: date, detail: s.detail.collapsedSpaces, reasons: reasons, kind: s.kind)
@@ -92,7 +94,7 @@ final class Classifier {
             guard letters >= 3 else { continue }
             let box = page.lines[i].box
             let pos = box.map { Double($0.midY) } ?? Double(i) / Double(max(n, 1))
-            guard pos < (box == nil ? 0.4 : 0.55) else { continue }
+            guard pos < 0.55 || (box == nil && i < 12) else { continue }
             var s = 0.0
             if let b = box, median > 0 { s += min(Double(b.height / median) - 1, 2) * 3 }
             if text.upperRatio > 0.7 && letters >= 4 { s += 2 }
@@ -101,13 +103,28 @@ final class Classifier {
             if let b = box, abs(b.midX - 0.5) < 0.1, b.width < 0.6 { s += 1 }
             scored.append((i, s))
         }
-        return scored.sorted { $0.1 > $1.1 }.prefix(8).map(\.0)
+        return scored.sorted { $0.1 > $1.1 }.prefix(10).map(\.0)
     }()
+
+    /// Słowa, które mogą stać w tytule przed właściwą nazwą dokumentu.
+    private static let titlePrefix = Re("^\\W*((ostateczne|przedsadowe|ponowne|pierwsze|drugie|elektroniczne|bankowe|wydruk|wypis|repertorium.*|centralna\\s+informacja|krajowego)\\W+)*$")
+
+    /// Czy trafienie wygląda na tytuł, a nie na zdanie, które tylko wspomina dokument.
+    private func looksLikeTitle(_ i: Int, _ m: NSTextCheckingResult) -> Bool {
+        let line = orig[i]
+        guard line.count <= 90 else { return false }
+        let before = fold[i].sub(NSRange(location: 0, length: m.range.location))
+        // „ODPOWIEDŹ NA WEZWANIE", „ZARZUTY OD NAKAZU" — to inny dokument niż ten po przyimku.
+        if Re("\\b(na|od|do|o|w|z|sprawie)\\s*((ostateczne|przedsadowe)\\s*)*$").matches(before) { return false }
+        if line.upperRatio > 0.7 { return true }
+        guard let first = line.first(where: { $0.isLetter }), first.isUppercase else { return false }
+        return Self.titlePrefix.matches(before)
+    }
 
     private func strongPass() -> Built? {
         for i in titleLines {
             for rule in Self.rules {
-                if let m = rule.re.first(in: fold[i]), let b = rule.build(self, i, m) { return b }
+                if let m = rule.re.first(in: fold[i]), looksLikeTitle(i, m), let b = rule.build(self, i, m) { return b }
             }
         }
         return nil
@@ -166,6 +183,7 @@ final class Classifier {
 
     /// Nagłówki, dla których wystarczy poprawna nazwa plus reszta linii („Oświadczenie o potrąceniu").
     private static let simpleRules: [Rule] = [
+        ("odpowiedz\\s+na\\s+((ostateczne|przedsadowe)\\s+)*wezwanie(\\s+do\\s+zaplaty)?", "Odpowiedź na wezwanie do zapłaty"),
         ("odpowiedz\\s+na\\s+reklamacje", "Odpowiedź na reklamację"),
         ("reklamacja", "Reklamacja"),
         ("odpowiedz\\s+na\\s+pozew", "Odpowiedź na pozew"),
@@ -381,7 +399,9 @@ final class Classifier {
                      detail: subject.letterCount >= 2 ? "temat: „\(Polish.restoreDiacritics(subject))”" : "")
     }
 
-    private func letterOrHeading() -> Built? {
+    private static let institution = Re("\\b(s\\.?\\s?a\\.?|sp\\.|spolka|bank|urzad|zaklad|towarzystwo|spoldzielnia|wspolnota|kancelaria|szpital|zus|pzu|izba|fundacja|stowarzyszenie|prezydent|starosta)(\\b|\\s|$)")
+
+    private func letter() -> Built? {
         if Re("szanown|^\\W*(dotyczy|dot\\.)\\s*:|w\\s+odpowiedzi\\s+na").matches(fullF) {
             var detail = ""
             if let i = fold.firstIndex(where: { Re("^\\W*(dotyczy|dot\\.)\\s*:").matches($0) }) {
@@ -389,11 +409,19 @@ final class Classifier {
                 if subject.letterCount >= 3 { detail = "dot. " + Polish.restoreDiacritics(String(subject.prefix(80))) }
             }
             if let sender = letterhead() {
+                // Firma albo urząd w nagłówku to niemal na pewno nadawca; samo nazwisko może być adresatem.
+                if Self.institution.matches(Fold.fold(sender)) {
+                    return Built(kind: "pismo", title: "Pismo \(sender)", detail: detail)
+                }
                 return Built(kind: "pismo", title: "Pismo \(sender)", detail: detail,
                              reasons: ["Sprawdź nadawcę pisma — odczytano go z nagłówka."])
             }
             return Built(kind: "pismo", title: "Pismo", detail: detail, reasons: ["Dopisz nadawcę pisma (np. „Pismo PZU SA”)."])
         }
+        return nil
+    }
+
+    private func headingFallback() -> Built? {
         if let i = titleLines.first, orig[i].letterCount >= 4, orig[i].count <= 70 {
             return Built(kind: "naglowek", title: Polish.tidy(orig[i]), detail: "",
                          reasons: ["Nie rozpoznano rodzaju dokumentu — opis wzięto z nagłówka."])
@@ -422,6 +450,11 @@ final class Classifier {
         guard var name = candidate else { return nil }
         if let cut = Re("\\s*(\\bnip\\b|\\bul\\.|\\bregon\\b|\\bnabywca\\b|\\d{2}-\\d{3}).*$").first(in: Fold.fold(name)) {
             name = (name as NSString).substring(to: cut.range.location)
+        }
+        // „Sprzedawca Nabywca" w jednej linii: obie strony się zlewają, więc tniemy po formie prawnej.
+        if fold[i].contains("nabywca") {
+            guard let form = Re("^.*?(sp\\.\\s*z\\s*o\\.?\\s*o\\.?|s\\.\\s?a\\.|sp\\.\\s*[jk]\\.|s\\.\\s?c\\.)").first(in: Fold.fold(name)) else { return nil }
+            name = (name as NSString).substring(to: form.range.location + form.range.length)
         }
         name = name.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-").union(.whitespaces))
         guard name.letterCount >= 3, !Re("^\\W*(nabywca|odbiorca|kupujacy|platnik)\\b").matches(Fold.fold(name)) else { return nil }
@@ -469,7 +502,7 @@ final class Classifier {
     private func courtName() -> String? {
         guard let m = Re("\\bsad\\s+(rejonowy|okregowy|apelacyjny|najwyzszy)\\b[^\\n]*").first(in: fullF) else { return nil }
         var name = full.sub(m.range)
-        if let cut = Re("(\\s*,|\\s+wydzial|\\s+sygn|\\s+w\\s+skladzie|\\s+dnia|\\s+z\\s+dnia|\\s+\\d)").first(in: Fold.fold(name)) {
+        if let cut = Re("(\\s*,|\\s+[ivxl]+\\s+wydzial|\\s+wydzial|\\s+sygn|\\s+w\\s+skladzie|\\s+dnia|\\s+z\\s+dnia|\\s+\\d)").first(in: Fold.fold(name)) {
             name = (name as NSString).substring(to: cut.range.location)
         }
         let words = properCase(name.collapsedSpaces).split(separator: " ").map(String.init)
@@ -528,10 +561,10 @@ final class Classifier {
 
     // MARK: - Data
 
-    private static let goodBefore = Re("(z\\s+dnia|dnia|w\\s+dniu|data\\s+(wystawienia|dokumentu|sporzadzenia)|wystawion[aoy]?(\\s+w\\s+dniu|\\s+dnia)?|sporzadzon[aoy]?|zawart[aoy]\\s+w\\s+dniu)\\s*[:.]?\\s*$")
-    private static let okBefore = Re("(data\\s+(sprzedazy|transakcji|operacji|zlecenia|ksiegowania|wykonania|nadania|wplywu|realizacji)|wyslano|sent|date|data)\\s*[:.]?\\s*$")
+    private static let goodBefore = Re("(z\\s+dnia|dnia|w\\s+dniu|data\\s+(wystawienia|dokumentu|sporzadzenia)|stan\\s+na\\s+dzien|wystawion[aoy]?(\\s+w\\s+dniu|\\s+dnia)?|sporzadzon[aoy]?|zawart[aoy]\\s+w\\s+dniu)\\s*[:.]?\\s*$")
+    private static let okBefore = Re("(data\\s+(zawarcia(\\s+umowy)?|wypisu|sprzedazy|transakcji|operacji|zlecenia|ksiegowania|wykonania|nadania|wplywu|realizacji)|wyslano|sent|date|data)\\s*[:.]?\\s*$")
     private static let placeDate = Re("^\\W*[a-z][a-z\\- ]{2,30},\\s*(dnia|dn\\.)?\\s*$")
-    private static let badBefore = Re("(ur\\.|urodz|pesel|termin|platnosc|platnosci|zaplaty\\s+do|wazn|do\\s+dnia|od\\s+dnia|wydan[yao]|ustaw[ay]?\\s+z\\s+dnia|rozporzadzeni[ae][^\\n]*z\\s+dnia|obowiazuj)[^\\n]{0,12}$")
+    private static let badBefore = Re("(ur\\.|urodz|pesel|termin|platnosc|platnosci|zaplaty\\s+do|wazn|do\\s+dnia|od\\s+dnia|wydan[yao]|ustaw[ay]?\\s+z\\s+dnia|rozpoznaniu|okres|przyjecia|rejestracji|\\bod\\s*$|\\bdo\\s*$|rozporzadzeni[ae][^\\n]*z\\s+dnia|obowiazuj)[^\\n]{0,12}$")
     private static let badAfter = Re("^[^\\n]{0,40}(kodeks|ustaw|dz\\.?\\s*u|o\\s+ochronie|prawo\\s+(budowlane|bankowe|upadlosciowe))")
 
     private func pickDate() -> (DMY?, Bool) {
@@ -539,6 +572,7 @@ final class Classifier {
         guard !found.isEmpty else { return (nil, false) }
         let ns = fullF as NSString
         var best: (DMY, Double)?
+        var plausible = Set<DMY>()   // bez dat urodzenia, terminów i dat ustaw
         for f in found {
             let nl = ns.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: f.range.location)).location
             let from = nl == NSNotFound ? 0 : nl + 1
@@ -554,9 +588,12 @@ final class Classifier {
             if Self.placeDate.matches(sameLineBefore) { s += 6 }
             if Self.badBefore.matches(before) { s -= 8 }
             if Self.badAfter.matches(after) { s -= 8 }
+            if s >= 0 { plausible.insert(f.date) }
             if best == nil || s > best!.1 { best = (f.date, s) }
         }
-        let distinct = Set(found.map(\.date)).count
-        return (best?.0, (best?.1 ?? 0) < 1 && distinct >= 2)
+        guard let (date, score) = best else { return (nil, false) }
+        // Same daty urodzenia, terminy płatności i daty ustaw: lepiej żadna niż fałszywa.
+        if score < 0 { return (nil, false) }
+        return (date, score < 1 || (score < 3 && plausible.count >= 2))
     }
 }

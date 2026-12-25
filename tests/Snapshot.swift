@@ -48,7 +48,7 @@ struct Snapshot {
             shot("2-akt", false, ContentView())
             model.pane = .list
             for dark in [false, true] { shot("3-lista", dark, ContentView()) }
-            model.removeAll()
+            model.clearList()
             shot("4-pusty", false, size: NSSize(width: 900, height: 600), ContentView())
             shot("5-ustawienia", false, size: NSSize(width: 520, height: 470), SettingsView())
             for dark in [false, true] { shot("6-o-aplikacji", dark, size: NSSize(width: 420, height: 470), AboutView()) }

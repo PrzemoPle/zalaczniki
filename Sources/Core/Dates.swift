@@ -50,6 +50,7 @@ enum PLDate {
     private static let digit = "[0-9OoIl]"
     private static let numericDMY = Re("(?<![0-9])(\(digit){1,2})\\s?[./-]\\s?(\(digit){1,2})\\s?[./-]\\s?(\(digit){4})(?![0-9])")
     private static let numericYMD = Re("(?<![0-9])([0-9]{4})[./-]([0-9]{1,2})[./-]([0-9]{1,2})(?![0-9])")
+    private static let shortYearDMY = Re("(?<![0-9./-])([0-9]{1,2})([./-])([0-9]{1,2})\\2([0-9]{2})(?![0-9]|[./-][0-9])")
     private static let wordsDMY = Re("(?<![0-9])([0-9]{1,2})\\s*(\(foldedGenitive.joined(separator: "|")))\\s*([0-9]{4})")
     private static let romanDMY = Re("(?<![0-9])([0-9]{1,2})[\\s.]+(xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i)[\\s.]+([0-9]{4})")
     private static let shortDMY = Re("(?<![0-9])([0-9]{1,2})[\\s.-]*(\(short.keys.joined(separator: "|")))[a-z]*\\.?[\\s.-]*([0-9]{4})")
@@ -80,6 +81,13 @@ enum PLDate {
         for m in numericDMY.all(in: folded) {
             if let d = num(folded.sub(m.range(at: 1))), let mo = num(folded.sub(m.range(at: 2))), let y = num(folded.sub(m.range(at: 3))) {
                 add(DMY(d: d, m: mo, y: y), m.range)
+            }
+        }
+        // „12.03.23": rok dwucyfrowy; 24 → 2024, 98 → 1998.
+        let limit = Calendar.current.component(.year, from: Date()) % 100 + 1
+        for m in shortYearDMY.all(in: folded) {
+            if let d = num(folded.sub(m.range(at: 1))), let mo = num(folded.sub(m.range(at: 3))), let yy = num(folded.sub(m.range(at: 4))) {
+                add(DMY(d: d, m: mo, y: yy <= limit ? 2000 + yy : 1900 + yy), m.range)
             }
         }
         for m in romanDMY.all(in: folded) {
