@@ -118,15 +118,35 @@ final class AppModel: ObservableObject {
     private let parallel = ProcessInfo.processInfo.activeProcessorCount >= 6 ? 2 : 1
     private var toastTask: Task<Void, Never>?
 
-    private let sessionURL: URL?
+    // Sprawy
+    @Published private(set) var caseID = UUID()
+    @Published var caseName = ""
+    @Published private(set) var cases: [CaseInfo] = []
+    @Published var showCases = false
+    var caseTitle: String { caseName.isEmpty ? "Sprawa bez nazwy" : caseName }
+
+    // Załączniki do wysłania
+    @Published var showExport = false
+    @Published var exportMerged: Bool { didSet { save(exportMerged, "exportMerged") } }
+    @Published var exportImagesAsPDF: Bool { didSet { save(exportImagesAsPDF, "exportImagesAsPDF") } }
+    @Published var exportIncludeList: Bool { didSet { save(exportIncludeList, "exportIncludeList") } }
+    @Published var exportStamp: StampPlace { didSet { save(exportStamp.rawValue, "exportStamp") } }
+    /// Liczba gotowych załączników w trakcie eksportu; nil = nic nie trwa.
+    @Published private(set) var exportDone: Int?
+    @Published private(set) var signedCount = 0
+    private var exportTask: Task<Void, Error>?
+    /// Kopiowanie jako lista z automatyczną numeracją (Word) zamiast zwykłego tekstu.
+    @Published var copyAsWordList: Bool { didSet { save(copyAsWordList, "copyAsWordList") } }
+
+    private let store: CaseStore?
     private var saver: AnyCancellable?
     private var quitObserver: NSObjectProtocol?
     var undoOverride: UndoManager?   // testy
     private var undo: UndoManager? { undoOverride ?? (NSApp?.mainWindow ?? NSApp?.windows.first { $0.isVisible && $0.canBecomeMain })?.undoManager }
 
-    /// `sessionURL` = nil wyłącza zapis (podglądy interfejsu w testach).
-    init(sessionURL: URL? = nil) {
-        self.sessionURL = sessionURL
+    /// `store` = nil wyłącza zapis (podglądy interfejsu w testach).
+    init(store: CaseStore? = nil) {
+        self.store = store
         let d = UserDefaults.standard
         numbering = Numbering(rawValue: d.string(forKey: "numbering") ?? "") ?? .dot
         dateStyle = DateStyle(rawValue: d.string(forKey: "dateStyle") ?? "") ?? .words
@@ -135,8 +155,14 @@ final class AppModel: ObservableObject {
         showMarks = d.object(forKey: "showMarks") as? Bool ?? true
         lowercaseStart = d.bool(forKey: "lowercaseStart")
         aiMode = AIMode(rawValue: d.string(forKey: "aiMode") ?? "") ?? .off
-        guard sessionURL != nil else { return }
-        restoreSession()
+        exportMerged = d.bool(forKey: "exportMerged")
+        exportImagesAsPDF = d.object(forKey: "exportImagesAsPDF") as? Bool ?? true
+        exportIncludeList = d.object(forKey: "exportIncludeList") as? Bool ?? true
+        exportStamp = StampPlace(rawValue: d.string(forKey: "exportStamp") ?? "") ?? .topRight
+        copyAsWordList = d.object(forKey: "copyAsWordList") as? Bool ?? true
+        guard let store else { return }
+        refreshCases()
+        if let last = store.lastID ?? cases.first?.id { load(last, welcome: true) }
         saver = objectWillChange
             .debounce(for: .seconds(0.8), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.saveSession() }
@@ -538,21 +564,79 @@ final class AppModel: ObservableObject {
         setList(new, "usunięcia z listy")
     }
 
-    /// Pyta i zaczyna pustą listę dla następnego pisma.
-    func newList() {
-        guard !items.isEmpty else { return }
-        let alert = NSAlert()
-        alert.messageText = "Zacząć nową listę?"
-        alert.informativeText = "Obecna lista (\(plural(items.count, "pozycja", "pozycje", "pozycji"))) zniknie z programu. Pliki na dysku zostaną nietknięte. Do zamknięcia programu możesz to cofnąć skrótem ⌘Z."
-        alert.addButton(withTitle: "Nowa lista")
-        alert.addButton(withTitle: "Anuluj")
-        if alert.runModal() == .alertFirstButtonReturn { clearList() }
-    }
-
+    /// Usuwa wszystkie pozycje z bieżącej sprawy (można cofnąć).
     func clearList() {
-        setList([], startAt: 1, "nowej listy")
+        guard !items.isEmpty else { return }
+        setList([], startAt: 1, "opróżnienia listy")
         skipped = []
         pane = .document
+    }
+
+    // MARK: - Sprawy
+
+    func refreshCases() { cases = store?.list() ?? [] }
+
+    /// Zapisuje bieżącą sprawę i zaczyna pustą.
+    func newCase() {
+        guard !items.isEmpty || !caseName.isEmpty else { return }
+        leaveCase()
+        refreshCases()
+    }
+
+    func openCase(_ id: UUID) {
+        showCases = false
+        guard id != caseID else { return }
+        leaveCase()
+        load(id, welcome: false)
+        refreshCases()
+    }
+
+    /// Zamyka bieżącą sprawę i ustawia pustą. Trwające odczyty przepadną — po powrocie ruszą od nowa.
+    private func leaveCase() {
+        if items.isEmpty && caseName.isEmpty { store?.discard(caseID) } else { saveSession() }
+        undo?.removeAllActions(withTarget: self)
+        queue = []
+        items = []; selectedIDs = []; skipped = []
+        startAt = 1; caseName = ""; caseID = UUID(); lastSaved = nil
+        pane = .document; zoom = 1
+        store?.lastID = nil
+    }
+
+    func askCaseName() {
+        guard let name = ask("Nazwa sprawy", "Na przykład „Kowalski p. Meblex”. Pojawi się w nazwach przygotowanych plików.", caseName, "Zapisz") else { return }
+        caseName = name.collapsedSpaces
+        saveSession()
+        refreshCases()
+    }
+
+    func askDeleteCase(_ id: UUID) {
+        guard let c = cases.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Usunąć sprawę „\(c.title)”?"
+        alert.informativeText = "Opisy tej sprawy (\(c.summary)) trafią do Kosza. Skany zostaną tam, gdzie są."
+        alert.addButton(withTitle: "Przenieś do Kosza")
+        alert.addButton(withTitle: "Anuluj")
+        if alert.runModal() == .alertFirstButtonReturn { deleteCase(id) }
+    }
+
+    func deleteCase(_ id: UUID) {
+        if id == caseID { leaveCase() }
+        do { try store?.trash(id) } catch { show("Nie udało się usunąć sprawy: \(error.localizedDescription)", .error) }
+        refreshCases()
+    }
+
+    private func ask(_ title: String, _ info: String, _ value: String, _ button: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = info
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = value
+        field.setAccessibilityLabel(title)
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Anuluj")
+        return alert.runModal() == .alertFirstButtonReturn ? field.stringValue.trimmed : nil
     }
 
     /// Zatwierdza zaznaczone i prowadzi do następnej niesprawdzonej — także tej bez ostrzeżenia.
@@ -618,52 +702,161 @@ final class AppModel: ObservableObject {
         let ready = unfinished.isEmpty
         guard confirmUnfinished("Kopiuj") else { return }
         NSPasteboard.general.clearContents()
+        // Zwykły tekst jest zawsze: wkleja go „Wklej i dopasuj styl" oraz programy bez list.
+        if copyAsWordList { NSPasteboard.general.setData(WordList.rtf(items.map(\.entry), options: options), forType: .rtf) }
         NSPasteboard.general.setString(renderedList, forType: .string)
         let count = plural(items.count, "pozycja", "pozycje", "pozycji")
         show(ready ? "Skopiowano listę — \(count)." : "Skopiowano niegotową listę — \(count).", ready ? .success : .info)
     }
 
-    func saveList() {
+    func saveList(word: Bool) {
         guard !items.isEmpty, confirmUnfinished("Zapisz") else { return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "Załączniki.txt"
+        panel.allowedContentTypes = [word ? UTType(filenameExtension: "docx") ?? .data : .plainText]
+        panel.nameFieldStringValue = exportName + (word ? ".docx" : ".txt")
         panel.prompt = "Zapisz"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try renderedList.write(to: url, atomically: true, encoding: .utf8)
+            if word { try WordList.docx(items.map(\.entry), options: options).write(to: url, options: .atomic) }
+            else { try renderedList.write(to: url, atomically: true, encoding: .utf8) }
             show("Zapisano \(url.lastPathComponent).")
         } catch {
             show("Nie udało się zapisać pliku: \(error.localizedDescription)", .error)
         }
     }
 
+    // MARK: - Załączniki do wysłania
+
+    private var exportName: String { FileNames.clean(caseName.isEmpty ? "Załączniki" : "Załączniki – \(caseName)") }
+
+    var exportItems: [ExportItem] {
+        items.enumerated().map { i, a in
+            var e = a.entry
+            e.detail = ""
+            return ExportItem(url: a.url, number: startAt + i, label: ListFormatter.describe(e, style: .numeric).trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: " r.$", with: "", options: .regularExpression))
+        }
+    }
+
+    func beginExport() {
+        guard !items.isEmpty, exportDone == nil else { return }
+        guard unreadCount == 0, !items.contains(where: { !$0.hasTitle }) else {
+            // Nazwy plików biorą się z opisów, więc tu nie ma drogi „mimo to".
+            show("Najpierw uzupełnij listę: " + unfinished.joined(separator: ", ") + ".", .error)
+            return selectNextToReview()
+        }
+        guard confirmUnfinished("Przygotuj") else { return }
+        signedCount = 0
+        showExport = true
+    }
+
+    func countSigned() {
+        let urls = items.map(\.url)
+        Task {
+            signedCount = await Task.detached(priority: .utility) { urls.filter(Exporter.isSigned).count }.value
+        }
+    }
+
+    func startExport() {
+        showExport = false
+        // Panel zapisu jest modalny; otwarty od razu zatrzymałby chowanie arkusza.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.chooseDestination() }
+    }
+
+    private func chooseDestination() {
+        if exportMerged {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.pdf]
+            panel.nameFieldStringValue = exportName + ".pdf"
+            panel.prompt = "Zapisz"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            if items.contains(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
+                return show("Ten plik jest jednym z załączników. Wybierz inną nazwę, żeby nie nadpisać oryginału.", .error)
+            }
+            export(to: url)
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.prompt = "Utwórz tutaj"
+            panel.message = "Wybierz miejsce, w którym powstanie folder „\(exportName)”."
+            guard panel.runModal() == .OK, let parent = panel.url else { return }
+            export(to: FileNames.free(parent.appendingPathComponent(exportName)))
+        }
+    }
+
+    func export(to url: URL) {
+        let list = exportItems, merged = exportMerged, stamp = exportStamp, title = exportName, images = exportImagesAsPDF
+        let docx = exportIncludeList ? WordList.docx(items.map(\.entry), options: options) : nil
+        exportDone = 0
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            let step: Exporter.Progress = { n in Task { @MainActor in if self?.exportDone != nil { self?.exportDone = n } } }
+            if merged { try Exporter.merge(list, to: url, stamp: stamp, title: title, progress: step) }
+            else { try Exporter.copies(list, into: url, imagesAsPDF: images, list: docx, progress: step) }
+        }
+        exportTask = task
+        Task {
+            let result = await task.result
+            exportDone = nil
+            switch result {
+            case .success:
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                show("Gotowe: \(plural(list.count, "załącznik", "załączniki", "załączników")) w „\(url.lastPathComponent)”.")
+            case let .failure(error) where error is CancellationError:
+                show("Przerwano. Żaden plik nie został zapisany.", .info)
+            case let .failure(error):
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Nie przygotowano załączników"
+                alert.informativeText = error.localizedDescription + "\n\nŻaden plik nie został zapisany."
+                alert.runModal()
+            }
+        }
+    }
+
+    func cancelExport() { exportTask?.cancel() }
+
     // MARK: - Autozapis
 
     private var saveFailed = false
+    private var lastSaved: Data?
 
     func saveSession() {
-        guard let sessionURL else { return }
-        let saved = SavedSession(startAt: startAt, items: items.map { a in
+        guard let store else { return }
+        var saved = SavedSession(name: caseName, startAt: startAt, items: items.map { a in
             SavedSession.Item(path: a.url.path, bookmark: a.bookmark, pageIndex: a.pageIndex, pageCount: a.pageCount,
                               orientation: a.orientation.rawValue, title: a.title, dateText: a.dateText, detail: a.detail,
                               reasons: a.reasons, reviewed: a.reviewed, fromAI: a.source == .ai,
-                              edited: a.edited.map(\.rawValue), analyzed: a.phase == .done || a.phase == .restoring, marks: a.marks)
+                              edited: a.edited.map(\.rawValue).sorted(), analyzed: a.phase == .done || a.phase == .restoring, marks: a.marks)
         })
+        // Samo otwarcie sprawy nie zmienia jej daty; pusta i bez nazwy w ogóle nie powstaje.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let content = try? encoder.encode(saved), content != lastSaved else { return }
+        if lastSaved == nil && items.isEmpty && caseName.isEmpty { return }
+        saved.modified = Date()
         do {
-            try SessionStore.save(saved, to: sessionURL)
+            try store.save(saved, caseID)
+            lastSaved = content
             saveFailed = false
         } catch where !saveFailed {
             saveFailed = true   // mówimy raz, nie przy każdej zmianie
-            show("Lista nie zapisuje się automatycznie: \(error.localizedDescription)", .error)
+            show("Sprawa nie zapisuje się automatycznie: \(error.localizedDescription)", .error)
         } catch {}
     }
 
-    private func restoreSession() {
-        guard let sessionURL, let saved = SessionStore.load(sessionURL), !saved.items.isEmpty else { return }
+    private func load(_ id: UUID, welcome: Bool) {
+        guard let store, var saved = store.load(id) else {
+            store?.lastID = nil
+            return
+        }
+        store.lastID = id
+        caseID = id
+        caseName = saved.name ?? ""
         startAt = max(1, saved.startAt)
         items = saved.items.map { s in
-            var a = Attachment(url: SessionStore.resolve(s))
+            var a = Attachment(url: CaseStore.resolve(s))
             a.bookmark = s.bookmark
             a.pageIndex = s.pageIndex; a.viewedPage = s.pageIndex; a.pageCount = max(1, s.pageCount)
             a.orientation = CGImagePropertyOrientation(rawValue: s.orientation) ?? .up
@@ -675,9 +868,14 @@ final class AppModel: ObservableObject {
             a.phase = s.analyzed ? .restoring : .waiting
             return a
         }
+        saved.modified = nil
+        saved.name = caseName
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        lastSaved = try? encoder.encode(saved)
         selection = items.first?.id
         queue = items.map(\.id)
-        show("Przywrócono ostatnią listę — \(plural(items.count, "pozycja", "pozycje", "pozycji")).", .info)
+        if welcome && !items.isEmpty { show("Otwarto ostatnią sprawę: \(caseTitle).", .info) }
         pump()
     }
 

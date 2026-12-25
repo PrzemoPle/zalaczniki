@@ -37,6 +37,17 @@ Załączniki:
 
 ![Gotowa lista z opcjami formatu](docs/lista.png)
 
+## Od skanów do gotowej wysyłki
+
+- **Sprawy** — każda lista ma nazwę i zapisuje się sama. ⌘N zaczyna nową sprawę, ⇧⌘O pokazuje wszystkie, z wyszukiwaniem.
+- **Lista dla Worda** — skopiowana lista ma prawdziwą numerację, która przelicza się po dołożeniu pozycji. Można ją też zapisać jako `.docx` albo `.txt`.
+- **Załączniki do wysłania** (⇧⌘E) — do wyboru:
+  - folder z kopiami, np. `Załącznik nr 3 – Faktura VAT nr FV-112-2024 z dnia 14.05.2024.pdf`; pliki PDF kopiowane są bajt w bajt, więc podpisy elektroniczne zostają ważne, a zdjęcia można zamienić na PDF;
+  - jeden PDF ze wszystkimi załącznikami, z oznaczeniem „Załącznik nr…" na pierwszych stronach i spisem zakładek.
+- Oryginały zostają nietknięte. Gdy brakuje choć jednego pliku, program niczego nie zapisuje i mówi, którego.
+
+![Przygotowanie załączników do wysłania](docs/wysylka.png)
+
 ## Szybkie sprawdzanie
 
 - Każda pozycja ma jeden z trzech stanów: ostrzeżenie, jeszcze niesprawdzona, sprawdzona. Na dole listy widać np. „12 z 40 sprawdzonych".
@@ -48,7 +59,8 @@ Załączniki:
 ## Praca nie ginie
 
 - Lista zapisuje się sama i wraca po ponownym otwarciu programu, także gdy plik zmienił nazwę lub folder.
-- ⌘Z cofa usunięcie, sortowanie, zmianę kolejności, ponowny odczyt i „Nowa lista" (⌘N).
+- ⌘Z cofa usunięcie, sortowanie, zmianę kolejności, ponowny odczyt i opróżnienie listy.
+- Usunięta sprawa trafia do Kosza.
 - Pola poprawione ręcznie nie są nadpisywane przez trwający odczyt.
 - Ostrzeżenie znika dopiero po „Sprawdzone" (⌘↩), a kopiowanie niegotowej listy wymaga potwierdzenia.
 - Pliki, których nie dało się dodać (np. `.docx`), są wymienione z nazwy, dopóki nie zamkniesz komunikatu.
@@ -58,8 +70,8 @@ Załączniki:
 Domyślnie **wszystko dzieje się na komputerze** — tekst odczytuje wbudowany w macOS silnik Apple Vision,
 a rozpoznawanie to lokalne reguły. Skany nie opuszczają dysku.
 
-Bieżąca lista (ścieżki plików, opisy, daty, dopiski — bez treści dokumentów) leży w
-`~/Library/Application Support/Zalaczniki/sesja.json`, czytelna tylko dla właściciela konta. „Nowa lista" ją czyści.
+Sprawy (nazwa, ścieżki plików, opisy, daty, dopiski — bez treści dokumentów) leżą w
+`~/Library/Application Support/Zalaczniki/sprawy/`, czytelne tylko dla właściciela konta. Zostają do usunięcia sprawy.
 
 Opcjonalnie, w Ustawieniach (⌘,), można włączyć opis trudnych dokumentów przez model Claude (Anthropic) —
 wtedy obraz pierwszej strony i odczytany tekst trafiają do API. Tryb jest domyślnie wyłączony, bo decyzja

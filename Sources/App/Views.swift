@@ -42,6 +42,9 @@ struct ContentView: View {
         }
         .overlay(dropOverlay)
         .overlay(alignment: .bottom) { ToastView() }
+        .overlay { ExportProgressView() }
+        .sheet(isPresented: $model.showExport) { ExportView().environmentObject(model) }
+        .background(EmptyView().sheet(isPresented: $model.showCases) { CasesView().environmentObject(model) })
         .toolbar { WindowToolbar() }
         .onAppear {
             // Pliki podane przy uruchomieniu (open -a Załączniki plik.pdf …).
@@ -88,12 +91,15 @@ struct WindowToolbar: ToolbarContent {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
-                Button("Zapisz listę jako .txt…", action: model.saveList)
+                Button("Przygotuj załączniki do wysłania…", action: model.beginExport)
+                Divider()
+                Button("Zapisz listę dla Worda (.docx)…") { model.saveList(word: true) }
+                Button("Zapisz listę jako tekst (.txt)…") { model.saveList(word: false) }
                 Divider()
                 Button("Sortuj według nazw plików", action: model.sortByName)
                 Button("Sortuj według dat dokumentów", action: model.sortByDate)
                 Divider()
-                Button("Nowa lista…", action: model.newList)
+                Button("Opróżnij listę", action: model.clearList)
             } label: {
                 Label("Więcej", systemImage: "ellipsis.circle")
             }
@@ -139,6 +145,7 @@ struct EmptyStateView: View {
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .padding(.top, 6)
+            RecentCases()
             SkippedNotice().frame(maxWidth: 460)
         }
         .padding(40)
@@ -180,6 +187,7 @@ struct SidebarView: View {
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { CaseHeader() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 SkippedNotice().padding(10)
@@ -731,7 +739,7 @@ struct ListPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 28) {
+            HStack(alignment: .top, spacing: 20) {
                 Form {
                     Picker("Numeracja:", selection: $model.numbering) {
                         ForEach(Numbering.allCases) { Text($0.label).tag($0) }
@@ -743,12 +751,15 @@ struct ListPane: View {
                         ForEach(LineEnding.allCases) { Text($0.label).tag($0) }
                     }
                 }
-                .frame(width: 330)
-                Form {
+                .frame(width: 300)
+                VStack(alignment: .leading, spacing: 7) {
                     Stepper("Pierwszy numer: \(model.startAt)", value: $model.startAt, in: 1...500)
                     Toggle("Nagłówek „Załączniki:”", isOn: $model.header)
                     Toggle("Opisy małą literą", isOn: $model.lowercaseStart)
+                    Toggle("Numeracja Worda", isOn: $model.copyAsWordList)
+                        .help("Skopiowana lista przelicza numery sama po dołożeniu pozycji. Wyłącz, jeśli wolisz wklejać zwykły tekst.")
                 }
+                .fixedSize()
             }
 
             if !model.unfinished.isEmpty {
@@ -782,10 +793,15 @@ struct ListPane: View {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
 
             HStack {
-                Text("Tekst możesz też zaznaczyć i skopiować fragment.")
-                    .font(.caption).foregroundColor(.quietText)
+                Button("Załączniki do wysłania…", action: model.beginExport)
+                    .controlSize(.large)
+                    .help("Numerowane kopie plików albo jeden PDF")
                 Spacer()
-                Button("Zapisz jako .txt…", action: model.saveList)
+                Menu("Zapisz listę") {
+                    Button("Dla Worda (.docx)…") { model.saveList(word: true) }
+                    Button("Jako tekst (.txt)…") { model.saveList(word: false) }
+                }
+                .fixedSize()
                 Button(action: model.copyList) {
                     Label("Kopiuj listę", systemImage: "doc.on.clipboard")
                 }

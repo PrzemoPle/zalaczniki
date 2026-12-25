@@ -108,6 +108,68 @@ private func coreTests() {
     try? FileManager.default.removeItem(at: dir)
 }
 
+@MainActor private func exportTests(_ dir: URL, _ q: AppModel) async {
+    let fm = FileManager.default
+    // Zdjęcie JPG i PDF obrócony o 90°.
+    let photo = dir.appendingPathComponent("zdjecie.jpg")
+    let rep = NSBitmapImageRep(data: textImage("ZDJĘCIE SZKODY").tiffRepresentation!)!
+    try! rep.representation(using: .jpeg, properties: [:])!.write(to: photo)
+    let turned = dir.appendingPathComponent("obrocony.pdf")
+    let td = PDFDocument(); let tp = PDFPage(image: textImage("PROTOKÓŁ ODBIORU ROBÓT\nsporządzony w dniu 09.10.2023 r. w Poznaniu przez obie strony umowy"))!
+    tp.rotation = 90; td.insert(tp, at: 0); td.write(to: turned)
+    let src = q.items[0].url
+    let list = [ExportItem(url: src, number: 7, label: "Faktura VAT nr FV/112/2024: \"meble\" z dnia 14.05.2024"),
+                ExportItem(url: photo, number: 8, label: "Fotografia"), ExportItem(url: turned, number: 9, label: "Protokół")]
+    check(list[0].fileName == "Załącznik nr 7 – Faktura VAT nr FV-112-2024 meble z dnia 14.05.2024", "bezpieczna nazwa pliku", list[0].fileName)
+    check(q.exportItems[0].fileName == "Załącznik nr 1 – Umowa najmu lokalu z dnia 01.09.2022", "nazwa z opisu i daty", q.exportItems[0].fileName)
+
+    let out = dir.appendingPathComponent("Załączniki – test")
+    do {
+        try Exporter.copies(list, into: out, imagesAsPDF: true, list: Data("x".utf8), progress: { _ in })
+        let names = try fm.contentsOfDirectory(atPath: out.path).sorted()
+        check(names.count == 4 && names.contains { $0.precomposedStringWithCanonicalMapping == "Załącznik nr 8 – Fotografia.pdf" }, "kopie z numerami, zdjęcie jako PDF", "\(names)")
+        let copy = names.first { $0.contains("nr 7") }!
+        check(try Data(contentsOf: out.appendingPathComponent(copy)) == Data(contentsOf: src), "kopia PDF identyczna co do bajtu")
+        check(FileNames.free(out).lastPathComponent == "Załączniki – test 2", "istniejący folder nie jest nadpisywany")
+    } catch { check(false, "kopie z numerami", "\(error)") }
+
+    let merged = dir.appendingPathComponent("zbiorczy.pdf")
+    do {
+        try Exporter.merge(list, to: merged, stamp: .topRight, title: "Test", progress: { _ in })
+        let d = PDFDocument(url: merged)!
+        check(d.pageCount == 3, "zbiorczy PDF ma wszystkie strony", "\(d.pageCount)")
+        check(d.page(at: 1)!.string?.contains("Załącznik nr 8") == true, "oznaczenie na pierwszej stronie", d.page(at: 1)!.string ?? "")
+        check(d.outlineRoot?.numberOfChildren == 3 && d.outlineRoot?.child(at: 2)?.label == "Załącznik nr 9 – Protokół", "zakładki z nazwami")
+        check(d.outlineRoot?.child(at: 2)?.destination?.page.flatMap { d.index(for: $0) } == 2, "zakładka prowadzi do właściwej strony")
+        let size = d.page(at: 2)!.bounds(for: .mediaBox)
+        check(size.width > size.height, "strona obrócona zachowuje układ", "\(size)")
+        let sheet = try PageLoader.load(merged, page: 2).image
+        let read = [.left, .right].map { OCR.recognize(PageLoader.upright(sheet, $0)).plainText }.joined()
+        check(Fold.fold(read).contains("protokol odbioru"), "treść obróconej strony czytelna", read)
+    } catch { check(false, "zbiorczy PDF", "\(error)") }
+
+    // Brak jednego pliku zatrzymuje całość i niczego nie zostawia.
+    let gone = ExportItem(url: dir.appendingPathComponent("nie-ma.pdf"), number: 10, label: "Brak")
+    let bad = dir.appendingPathComponent("niepelne")
+    do { try Exporter.copies(list + [gone], into: bad, imagesAsPDF: true, list: nil, progress: { _ in }); check(false, "brakujący plik zatrzymuje eksport") }
+    catch { check(error.localizedDescription.contains("Załącznik nr 10") && !fm.fileExists(atPath: bad.path), "brakujący plik zatrzymuje eksport", error.localizedDescription) }
+
+    // Word: numeracja w stylu listy, nie w tekście.
+    var o = ListOptions(); o.startAt = 5; o.numbering = .word
+    let entries = [ListEntry(title: "Umowa <A & B>", dateText: "01.09.2022", detail: "", fallbackName: ""), ListEntry(title: "Wyrok", dateText: "", detail: "na kwotę 4\u{00A0}920,00 zł", fallbackName: "")]
+    let docx = dir.appendingPathComponent("lista.docx"); try! WordList.docx(entries, options: o).write(to: docx)
+    let text = (try? NSAttributedString(url: docx, options: [:], documentAttributes: nil))?.string ?? ""
+    check(text.contains("Umowa <A & B> z dnia 1 września 2022 r.;") && text.contains("4\u{00A0}920,00 zł."), "docx otwiera się i ma pełną treść", text)
+    let rtf = WordList.rtf(entries, options: o)
+    let numbering = String(decoding: rtf, as: UTF8.self).components(separatedBy: "\\levelnumbers")[0]
+    check(numbering.contains("\\'10Za\\'b3\\'b9cznik nr \\'00 \\'96;") && !numbering.contains("\\u3"), "polskie litery w numerze listy dla Worda", numbering)
+    let pasted = NSAttributedString(rtf: rtf, documentAttributes: nil)
+    let at = (pasted?.string as NSString?)?.range(of: "Wyrok").location ?? 0
+    let style = pasted?.attribute(.paragraphStyle, at: at, effectiveRange: nil) as? NSParagraphStyle
+    check(style?.textLists.count == 1 && style?.textLists.first?.startingItemNumber == 5 && pasted!.string.contains("Umowa <A & B>") && pasted!.string.contains("września"),
+          "rtf ze schowka: prawdziwa lista od 5, polskie znaki", pasted?.string ?? "")
+}
+
 /// Dokument cyfrowy (z warstwą tekstu): źródło daty liczone z PDF, także na stronie obróconej.
 private func textPDFMarks() {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("zal-\(UUID().uuidString).pdf")
@@ -126,6 +188,21 @@ private func textPDFMarks() {
     guard let text = OCR.fromEmbedded(loaded.embeddedText) else { return check(false, "warstwa tekstu odczytana") }
     let marks = SourceMark.find(Classifier.classify(text), in: text, page: loaded)
     let d = marks.first { $0.kind == .date }
+    // Ten sam dokument z obrotem strony ustawionym przez skaner.
+    for rotation in [90, 180, 270] {
+        let turned = PDFDocument(url: url)!
+        turned.page(at: 0)!.rotation = rotation
+        let file = url.deletingPathExtension().appendingPathExtension("\(rotation).pdf")
+        turned.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let p = try! PageLoader.load(file, page: 0)
+        check(OCR.recognize(p.image).plainText.letterCount > 100, "strona obrócona o \(rotation)° nie jest pusta")
+        let t = OCR.fromEmbedded(p.embeddedText)!
+        let m = SourceMark.find(Classifier.classify(t), in: t, page: p).first { $0.kind == .date }
+        // Położenie daty po obrocie wyliczone z położenia na prostej stronie.
+        let want: (Double, Double)? = d.map { rotation == 90 ? (1 - $0.y - $0.height, $0.x) : rotation == 180 ? (1 - $0.x - $0.width, 1 - $0.y - $0.height) : ($0.y, 1 - $0.x - $0.width) }
+        check(m != nil && want != nil && abs(m!.x - want!.0) < 0.02 && abs(m!.y - want!.1) < 0.02, "źródło daty przy obrocie \(rotation)°", "\(String(describing: m)) chcemy \(String(describing: want))")
+    }
     check(d != nil && abs(d!.y - (842 - 755) / 842) < 0.03 && d!.x > 0.2 && d!.width < 0.2, "źródło daty z warstwy tekstu PDF", "\(marks)")
 }
 
@@ -157,9 +234,10 @@ private func textImage(_ text: String) -> NSImage {
     let b = pdf("2.pdf", ["OŚWIADCZENIE\no wykonaniu umowy najmu lokalu mieszkalnego, bez podania terminu"])
     let c = pdf("pod/folder/3.pdf", ["POKWITOWANIE ODBIORU\nPoznań, 07.07.2023, odebrano klucze do lokalu mieszkalnego"])
     fm.createFile(atPath: dir.appendingPathComponent("umowa.docx").path, contents: Data("x".utf8))
-    let session = dir.appendingPathComponent("stan/sesja.json")
+    let state = dir.appendingPathComponent("stan")
+    let legacy = state.appendingPathComponent("sesja.json")
 
-    let m = AppModel(sessionURL: session)
+    let m = AppModel(store: CaseStore(state))
     let undo = UndoManager(); undo.groupsByEvent = false
     m.undoOverride = undo
     func step(_ body: () -> Void) { undo.beginUndoGrouping(); body(); undo.endUndoGrouping() }
@@ -214,13 +292,14 @@ private func textImage(_ text: String) -> NSImage {
     // Autozapis i powrót do pracy.
     await idle(m)
     m.saveSession()
+    let session = CaseStore(state).url(m.caseID)
     let raw = (try? String(contentsOf: session, encoding: .utf8)) ?? ""
     check(!raw.contains("pomiędzy stronami"), "treść dokumentów nie trafia do pliku sesji")
     let perms = (try? fm.attributesOfItem(atPath: session.path))?[.posixPermissions] as? Int
     check(perms == 0o600, "sesja czytelna tylko dla właściciela", "\(String(describing: perms))")
     try! fm.moveItem(at: a, to: dir.appendingPathComponent("przeniesiony.pdf"))
     try! fm.removeItem(at: c)
-    let m2 = AppModel(sessionURL: session)
+    let m2 = AppModel(store: CaseStore(state))
     check(m2.items.map(\.title) == m.items.map(\.title), "przywrócone opisy i kolejność", "\(m2.items.map(\.title))")
     check(m2.startAt == 41, "przywrócony numer początkowy")
     await idle(m2)
@@ -230,7 +309,7 @@ private func textImage(_ text: String) -> NSImage {
     check(m2.items.count == 3 && m2.skipped.first?.reason == .duplicate, "duplikat zgłoszony z nazwą")
 
     // Trzy stany: do sprawdzenia / niesprawdzone / sprawdzone; ⌘↩ prowadzi po wszystkich pozycjach.
-    let p = AppModel(sessionURL: nil); p.undoOverride = undo
+    let p = AppModel(store: nil); p.undoOverride = undo
     let f1 = pdf("n1.pdf", ["UMOWA NAJMU LOKALU\nzawarta w dniu 01.09.2022 r. w Poznaniu pomiędzy stronami umowy"])
     let f2 = pdf("n2.pdf", ["WYPOWIEDZENIE UMOWY NAJMU\nPoznań, dnia 05.10.2023 r., wypowiadam umowę najmu lokalu"])
     let f3 = pdf("n3.pdf", ["ANEKS NR 1 DO UMOWY NAJMU\nzawarty w dniu 07.10.2023 r. w Poznaniu pomiędzy stronami umowy"])
@@ -275,16 +354,41 @@ private func textImage(_ text: String) -> NSImage {
 
     // Zapis z wersji 1.2 (bez pola marks) musi się otworzyć.
     let old = #"{"version":1,"startAt":3,"items":[{"path":"\#(f1.path)","pageIndex":0,"pageCount":1,"orientation":1,"title":"Stary opis","dateText":"","detail":"","reasons":[],"reviewed":true,"fromAI":false,"edited":["title"],"analyzed":true}]}"#
-    try! Data(old.utf8).write(to: session)
-    let m4 = AppModel(sessionURL: session)
+    try! Data(old.utf8).write(to: legacy)
+    let m4 = AppModel(store: CaseStore(state))
+    check(!fm.fileExists(atPath: legacy.path) && m4.cases.count == 2, "stara lista staje się sprawą obok istniejącej", "\(m4.cases.count)")
     check(m4.items.first?.title == "Stary opis" && m4.startAt == 3, "zapis z 1.2 otwiera się w 1.3")
     await idle(m4)
 
     // Uszkodzony plik sesji nie może wywrócić programu ani zostać po cichu nadpisany.
-    try! Data("{zepsute".utf8).write(to: session)
-    let m3 = AppModel(sessionURL: session)
-    let backups = (try? fm.contentsOfDirectory(atPath: session.deletingLastPathComponent().path))?.filter { $0.contains("uszkodzona") } ?? []
+    let broken = CaseStore(state)
+    try! Data("{zepsute".utf8).write(to: broken.url(m4.caseID)); broken.lastID = m4.caseID
+    let m3 = AppModel(store: broken)
+    let backups = (try? fm.contentsOfDirectory(atPath: state.appendingPathComponent("sprawy").path))?.filter { $0.contains("uszkodzona") } ?? []
     check(m3.items.isEmpty && backups.count == 1, "uszkodzona sesja odłożona na bok", "\(backups)")
+
+    // Sprawy: nowa niczego nie kasuje, powrót przywraca, pusta bez nazwy znika.
+    let cs = CaseStore(dir.appendingPathComponent("sprawy-test"))
+    let q = AppModel(store: cs); q.undoOverride = undo
+    q.caseName = "Kowalski p. Meblex"; q.add([f1, f2]); await idle(q)
+    let first = q.caseID
+    q.newCase()
+    check(q.items.isEmpty && q.caseName.isEmpty && q.cases.map(\.name) == ["Kowalski p. Meblex"], "nowa sprawa zostawia poprzednią")
+    q.add([f3])
+    q.openCase(first)   // w trakcie odczytu
+    check(q.items.count == 2 && q.caseName == "Kowalski p. Meblex" && q.cases.count == 2, "powrót do sprawy", "\(q.cases)")
+    await idle(q)
+    let other = q.cases.first { $0.id != first }!.id
+    q.openCase(other); await idle(q)
+    check(q.items.count == 1 && q.items[0].title.hasPrefix("Aneks"), "przerwany odczyt rusza po powrocie", q.items.first?.title ?? "")
+    q.newCase(); q.saveSession(); q.openCase(first)
+    check(q.cases.count == 2, "pusta sprawa bez nazwy nie zostaje na liście")
+    await idle(q)
+    let before = cs.list().first { $0.id == first }!.modified
+    q.saveSession()
+    check(cs.list().first { $0.id == first }!.modified == before, "samo otwarcie nie zmienia daty sprawy")
+
+    await exportTests(dir, q)
 }
 
 @main

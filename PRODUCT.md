@@ -19,4 +19,4 @@ Polski, rzeczowy, kancelaryjny. Opisy w mianowniku, z polskimi znakami, bez dat 
 ## Założenia (wywnioskowane z briefu, do potwierdzenia)
 - Kolejność załączników = kolejność plików (sortowanie naturalne po nazwie), z możliwością przestawiania.
 - Od 1.3 każda pozycja wymaga świadomego „Sprawdzone"; niesprawdzone bez ostrzeżeń nie blokują jednak kopiowania.
-- Od 1.2 lista zapisuje się sama i wraca po ponownym uruchomieniu (jedna bieżąca lista, bez zapisu osobnych spraw).
+- Od 2.0 jednostką pracy jest sprawa: ma nazwę, zapisuje się sama, można do niej wrócić.

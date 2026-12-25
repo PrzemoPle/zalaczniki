@@ -114,7 +114,7 @@ enum PageLoader {
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.scaleBy(x: scale, y: scale)
-        ctx.concatenate(page.transform(for: .mediaBox))
+        // draw() samo uwzględnia obrót strony; dołożenie transform(for:) obracałoby ją drugi raz poza kadr.
         page.draw(with: .mediaBox, to: ctx)
         guard let image = ctx.makeImage() else { throw LoadError.unreadable }
         return image

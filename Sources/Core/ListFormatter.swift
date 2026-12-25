@@ -61,10 +61,15 @@ enum ListFormatter {
     }
 
     static func render(_ entries: [ListEntry], options o: ListOptions) -> String {
+        let lines = bodies(entries, options: o).enumerated().map { o.numbering.prefix(o.startAt + $0.offset) + $0.element }
+        return ((o.header ? ["Załączniki:"] : []) + lines).joined(separator: "\n") + "\n"
+    }
+
+    /// Same opisy z końcówkami, bez numerów (te w Wordzie dokłada numeracja listy).
+    static func bodies(_ entries: [ListEntry], options o: ListOptions) -> [String] {
         var out: [String] = []
-        if o.header { out.append("Załączniki:") }
         for (idx, e) in entries.enumerated() {
-            var line = o.numbering.prefix(o.startAt + idx) + describe(e, style: o.dateStyle, lowercaseStart: o.lowercaseStart)
+            var line = describe(e, style: o.dateStyle, lowercaseStart: o.lowercaseStart)
             if o.ending == .semicolon {
                 line = line.trimmingCharacters(in: CharacterSet(charactersIn: ";, "))
                 if idx < entries.count - 1 { line += ";" }
@@ -72,6 +77,6 @@ enum ListFormatter {
             }
             out.append(line)
         }
-        return out.joined(separator: "\n") + "\n"
+        return out
     }
 }

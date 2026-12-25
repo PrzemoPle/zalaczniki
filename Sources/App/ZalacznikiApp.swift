@@ -3,7 +3,7 @@ import SwiftUI
 @main
 struct ZalacznikiApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel(sessionURL: SessionStore.defaultURL)
+    @StateObject private var model = AppModel(store: CaseStore(CaseStore.defaultDirectory))
 
     init() {
         // Ścieżki z wiersza poleceń obsługujemy sami (ContentView.onAppear). Gdyby AppKit
@@ -21,11 +21,17 @@ struct ZalacznikiApp: App {
                 Button("O aplikacji \(AppInfo.name)", action: AboutWindow.show)
             }
             CommandGroup(replacing: .newItem) {
-                Button("Nowa lista…", action: model.newList).keyboardShortcut("n")
+                Button("Nowa sprawa", action: model.newCase).keyboardShortcut("n")
+                Button("Sprawy…") { model.refreshCases(); model.showCases = true }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("Nazwij sprawę…", action: model.askCaseName)
+                Divider()
                 Button("Dodaj pliki…", action: model.openPanel).keyboardShortcut("o")
             }
             CommandGroup(replacing: .saveItem) {
-                Button("Zapisz listę jako .txt…", action: model.saveList).keyboardShortcut("s")
+                Button("Zapisz listę dla Worda (.docx)…") { model.saveList(word: true) }.keyboardShortcut("s")
+                Button("Zapisz listę jako tekst (.txt)…") { model.saveList(word: false) }
+                Divider()
+                Button("Przygotuj załączniki do wysłania…", action: model.beginExport).keyboardShortcut("e", modifiers: [.command, .shift])
             }
             CommandMenu("Lista") {
                 Button("Kopiuj listę", action: model.copyList).keyboardShortcut("c", modifiers: [.command, .shift])

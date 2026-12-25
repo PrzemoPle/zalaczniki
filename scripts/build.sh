@@ -13,7 +13,7 @@ set -euo pipefail
 KORZEN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUDOWA="$KORZEN/build"
 APP="$BUDOWA/Załączniki.app"
-WERSJA="1.3.0"
+WERSJA="2.0.0"
 DATA_WYDANIA="2026-12-25"   # pokazywana w oknie „O aplikacji"
 MINIMUM="12.3"
 PROFIL="${ZALACZNIKI_PROFIL_NOTARYZACJI:-zalaczniki}"
